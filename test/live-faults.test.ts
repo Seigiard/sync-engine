@@ -21,6 +21,12 @@ type Fault = "handler fails" | "handler dies" | "handler interrupts" | "publish 
 const io = <A>(run: () => Promise<A>) =>
   Effect.tryPromise({ try: run, catch: (cause) => TestFailure.make({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 
+const temporaryRoot = (prefix: string) =>
+  Effect.acquireRelease(
+    io(() => mkdtemp(join(tmpdir(), prefix))),
+    (root) => Effect.promise(() => rm(root, { recursive: true, force: true })),
+  );
+
 const closeOf = (scope: Scope.Closeable) =>
   Effect.exit(Scope.close(scope, Exit.void)).pipe(
     Effect.map((exit) => (Exit.isSuccess(exit) ? ("closed" as const) : ("close failed" as const))),
@@ -68,138 +74,146 @@ function faultsFor(activity: Activity, kind: ExitKind): Set<Fault> {
   }
 }
 
-async function runFaultCell(activity: Activity, kind: ExitKind) {
-  const root = await mkdtemp(join(tmpdir(), "sync-engine-live-fault-"));
-  const sourcePath = join(root, "source");
-  const parkedPath = join(root, "parked");
-  const outputPath = join(root, "output");
-  const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
-  await mkdir(sourcePath);
-  await Bun.write(join(sourcePath, "note.txt"), "Original");
-  await utimes(join(sourcePath, "note.txt"), stamp, stamp);
-  // Each fault fires once, in the activity under test; recovery then runs without faults.
-  const armed = faultsFor(activity, kind);
-  const fire = (fault: Fault, inScope: boolean) => inScope && armed.delete(fault);
-  const published: (readonly string[])[] = [];
-  const openingHeld = Promise.withResolvers<void>();
-  const closeHeld = Promise.withResolvers<void>();
-  const closeHolding = Promise.withResolvers<void>();
-  let initialDeclarations = 0;
-  let followUpDeclarations = 0;
-  const park = () => rename(sourcePath, parkedPath);
-  const unpark = () => rename(parkedPath, sourcePath).catch(() => {});
-  const options = {
-    sourcePath,
-    outputPath,
-    reconcileIntervalMs: 0,
-    recovery: { existing: Effect.succeed(true) },
-    freshness: {
-      describe: (path: string) =>
-        path === "note.txt" ? { sourcePaths: ["note.txt"], resultKind: "note", processingVersion: "v1", outputPaths: ["note.txt"] } : undefined,
-    },
-    declare: (_entries: unknown, request: { readonly kind: string; readonly changedPaths: readonly string[] }) =>
-      Effect.gen(function* () {
-        const initial = request.kind === "initial";
-        if (initial) initialDeclarations += 1;
-        else followUpDeclarations += 1;
-        // The opening under test waits until its hint was admitted, so the hint arrives during that opening.
-        if (initial && initialDeclarations === 1 && activity === "opening") yield* Effect.promise(() => openingHeld.promise);
-        const finalizerHere = activity === "pass" ? !initial : initial;
-        if (fire("finalizer dies", finalizerHere)) yield* Effect.addFinalizer(() => Effect.die("attempt finalizer failed"));
-        return {
-          work: ["note.txt"],
-          publish: Effect.gen(function* () {
-            if (fire("publish fails", !initial)) return yield* TestFailure.make({ message: "publication failed" });
-            if (!initial) published.push(request.changedPaths);
-            if (fire("trailing scan fails", !initial)) yield* io(park);
-          }),
-        };
-      }),
-    handle: (path: string) =>
-      Effect.suspend(() => {
-        // The opening under test is the first one; the pass under test is the first follow-up.
-        const inScope = activity === "opening" ? initialDeclarations === 1 && followUpDeclarations === 0 : followUpDeclarations === 1;
-        if (fire("handler fails", inScope)) return Effect.fail(TestFailure.make({ message: "handler failed" }));
-        if (fire("handler dies", inScope)) return Effect.die("handler defect");
-        if (fire("handler interrupts", inScope)) return Effect.interrupt;
-        return io(async () => {
-          await Bun.write(join(outputPath, path), await readFile(join(sourcePath, path), "utf8"));
-          return [] as string[];
-        });
-      }),
-  };
-  try {
-    const scope = await Effect.runPromise(Scope.make());
-    const session = (await Effect.runPromise(
-      startLiveSynchronizationWithHooks(options, {
-        afterOpeningPublication: Effect.suspend(() =>
-          fire("trailing scan fails", activity === "opening" && initialDeclarations === 1) ? io(park).pipe(Effect.orDie) : Effect.void,
-        ),
-        beforeAttemptClose: () =>
-          Effect.suspend(() =>
-            fire("close is held", true)
-              ? Effect.sync(() => closeHolding.resolve()).pipe(Effect.andThen(Effect.promise(() => closeHeld.promise)))
-              : io(unpark).pipe(Effect.orDie),
-          ),
-      }).pipe(Scope.provide(scope)),
-    )) as LiveHandle<string, Error>;
-    // #when the activity under test exits as `kind`
-    const result = await Effect.runPromise(
-      Effect.gen(function* () {
-        if (activity === "opening") {
-          yield* session.notify(["note.txt"]);
-          openingHeld.resolve();
-        } else {
-          yield* session.ready;
-          yield* session.notify(["note.txt"]);
-        }
-        const hintPublished = () => Arr.filter(published, (paths) => paths.includes("note.txt")).length;
-        if (activity === "close" && kind === "interruption") {
-          // Stop the session once the failed attempt's close is held.
-          yield* Effect.promise(() => closeHolding.promise);
-          const closing = yield* Effect.forkDetach(closeOf(scope));
-          const completion = yield* settleWithCause(session.awaitCompletion);
-          const closed = yield* Fiber.join(closing);
-          closeHeld.resolve();
+function runFaultCell(activity: Activity, kind: ExitKind) {
+  const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
+  let ownedScope: Scope.Closeable | undefined;
+  let scopeClosed = false;
+  return Effect.gen(function* () {
+    const root = yield* temporaryRoot("sync-engine-live-fault-");
+    const sourcePath = join(root, "source");
+    const parkedPath = join(root, "parked");
+    const outputPath = join(root, "output");
+    const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
+    yield* io(() => mkdir(sourcePath));
+    yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Original"));
+    yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+    // Each fault fires once, in the activity under test; recovery then runs without faults.
+    const armed = faultsFor(activity, kind);
+    const fire = (fault: Fault, inScope: boolean) => inScope && armed.delete(fault);
+    const published: (readonly string[])[] = [];
+    const openingHeld = Promise.withResolvers<void>();
+    const closeHeld = Promise.withResolvers<void>();
+    const closeHolding = Promise.withResolvers<void>();
+    cleanup.push(Effect.sync(() => openingHeld.resolve()));
+    cleanup.push(Effect.sync(() => closeHolding.resolve()));
+    cleanup.push(Effect.sync(() => closeHeld.resolve()));
+    cleanup.push(Effect.suspend(() => (ownedScope === undefined || scopeClosed ? Effect.void : Scope.close(ownedScope, Exit.void))));
+    let initialDeclarations = 0;
+    let followUpDeclarations = 0;
+    const park = () => rename(sourcePath, parkedPath);
+    const unpark = () => rename(parkedPath, sourcePath).catch(() => {});
+    const options = {
+      sourcePath,
+      outputPath,
+      reconcileIntervalMs: 0,
+      recovery: { existing: Effect.succeed(true) },
+      freshness: {
+        describe: (path: string) =>
+          path === "note.txt" ? { sourcePaths: ["note.txt"], resultKind: "note", processingVersion: "v1", outputPaths: ["note.txt"] } : undefined,
+      },
+      declare: (_entries: unknown, request: { readonly kind: string; readonly changedPaths: readonly string[] }) =>
+        Effect.gen(function* () {
+          const initial = request.kind === "initial";
+          if (initial) initialDeclarations += 1;
+          else followUpDeclarations += 1;
+          // The opening under test waits until its hint was admitted, so the hint arrives during that opening.
+          if (initial && initialDeclarations === 1 && activity === "opening") yield* Effect.promise(() => openingHeld.promise);
+          const finalizerHere = activity === "pass" ? !initial : initial;
+          if (fire("finalizer dies", finalizerHere)) yield* Effect.addFinalizer(() => Effect.die("attempt finalizer failed"));
           return {
-            ready: yield* settle(session.ready),
-            completion: completion.settled,
-            finalizerCause: completion.finalizerCause,
-            state: (yield* session.status).state,
-            recovered: yield* session.requestPass(),
-            hintPublished: hintPublished(),
-            openings: initialDeclarations,
-            closed,
-            unfired: [...armed] as readonly Fault[],
+            work: ["note.txt"],
+            publish: Effect.gen(function* () {
+              if (fire("publish fails", !initial)) return yield* TestFailure.make({ message: "publication failed" });
+              if (!initial) published.push(request.changedPaths);
+              if (fire("trailing scan fails", !initial)) yield* io(park);
+            }),
           };
-        }
-        const ready = yield* settle(session.ready);
-        const completion = yield* settleWithCause(session.awaitCompletion);
-        yield* io(unpark);
-        const state = (yield* session.status).state;
-        yield* session.requestPass();
-        const recovered = yield* settle(session.awaitCompletion);
-        const closed = yield* closeOf(scope);
-        return {
-          ready,
-          completion: completion.settled,
-          finalizerCause: completion.finalizerCause,
-          state,
-          recovered,
-          hintPublished: hintPublished(),
-          openings: initialDeclarations,
-          closed,
-          unfired: [...armed] as readonly Fault[],
-        };
+        }),
+      handle: (path: string) =>
+        Effect.suspend(() => {
+          // The opening under test is the first one; the pass under test is the first follow-up.
+          const inScope = activity === "opening" ? initialDeclarations === 1 && followUpDeclarations === 0 : followUpDeclarations === 1;
+          if (fire("handler fails", inScope)) return Effect.fail(TestFailure.make({ message: "handler failed" }));
+          if (fire("handler dies", inScope)) return Effect.die("handler defect");
+          if (fire("handler interrupts", inScope)) return Effect.interrupt;
+          return Effect.gen(function* () {
+            const bytes = yield* io(() => readFile(join(sourcePath, path), "utf8"));
+            yield* io(() => Bun.write(join(outputPath, path), bytes));
+            return [] as string[];
+          }).pipe(Effect.uninterruptible);
+        }),
+    };
+    ownedScope = yield* Scope.make();
+    const scope = ownedScope;
+    const session = (yield* startLiveSynchronizationWithHooks(options, {
+      afterOpeningPublication: Effect.suspend(() =>
+        fire("trailing scan fails", activity === "opening" && initialDeclarations === 1) ? io(park).pipe(Effect.orDie) : Effect.void,
+      ),
+      beforeAttemptClose: () =>
+        Effect.suspend(() =>
+          fire("close is held", true)
+            ? Effect.sync(() => closeHolding.resolve()).pipe(Effect.andThen(Effect.promise(() => closeHeld.promise)))
+            : io(unpark).pipe(Effect.orDie),
+        ),
+    }).pipe(Scope.provide(scope))) as LiveHandle<string, Error>;
+    // #when the activity under test exits as `kind`
+    if (activity === "opening") {
+      yield* session.notify(["note.txt"]);
+      openingHeld.resolve();
+    } else {
+      yield* session.ready;
+      yield* session.notify(["note.txt"]);
+    }
+    const hintPublished = () => Arr.filter(published, (paths) => paths.includes("note.txt")).length;
+    if (activity === "close" && kind === "interruption") {
+      // Stop the session once the failed attempt's close is held.
+      yield* Effect.promise(() => closeHolding.promise);
+      const closing = yield* Effect.forkDetach(closeOf(scope));
+      const completion = yield* settleWithCause(session.awaitCompletion);
+      const closed = yield* closing.pipe(Fiber.join);
+      scopeClosed = closed !== "hung";
+      closeHeld.resolve();
+      const ready = yield* settle(session.ready);
+      const status = yield* session.status;
+      const recovered = yield* session.requestPass();
+      return {
+        ready,
+        completion: completion.settled,
+        finalizerCause: completion.finalizerCause,
+        state: status.state,
+        recovered,
+        hintPublished: hintPublished(),
+        openings: initialDeclarations,
+        closed,
+        unfired: [...armed] as readonly Fault[],
+      };
+    }
+    const ready = yield* settle(session.ready);
+    const completion = yield* settleWithCause(session.awaitCompletion);
+    yield* io(unpark);
+    const status = yield* session.status;
+    yield* session.requestPass();
+    const recovered = yield* settle(session.awaitCompletion);
+    const closed = yield* closeOf(scope);
+    scopeClosed = closed !== "hung";
+    return {
+      ready,
+      completion: completion.settled,
+      finalizerCause: completion.finalizerCause,
+      state: status.state,
+      recovered,
+      hintPublished: hintPublished(),
+      openings: initialDeclarations,
+      closed,
+      unfired: [...armed] as readonly Fault[],
+    };
+  }).pipe(
+    Effect.ensuring(
+      Effect.gen(function* () {
+        for (const finalizer of cleanup) yield* finalizer;
       }),
-    );
-    return result;
-  } finally {
-    openingHeld.resolve();
-    closeHolding.resolve();
-    closeHeld.resolve();
-    await rm(root, { recursive: true, force: true });
-  }
+    ),
+  );
 }
 
 // `openings` counts initial declarations: a failure that ends an attempt makes the next request reopen.
@@ -261,11 +275,14 @@ test.each([
   ],
 ] as const)(
   "an interpreter activity reports one outcome whatever its exit: %s × %s",
-  async (activity, kind, expected) => {
-    // #given a recoverable session with prior output and one armed fault
-    const result = await runFaultCell(activity, kind);
-    // #then ready and completion settle, the session is not left busy, and the hint is published exactly once
-    expect(result).toEqual(expected);
-  },
+  (activity, kind, expected) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        // #given a recoverable session with prior output and one armed fault
+        const result = yield* runFaultCell(activity, kind);
+        // #then ready and completion settle, the session is not left busy, and the hint is published exactly once
+        expect(result).toEqual(expected);
+      }).pipe(Effect.scoped),
+    ),
   20_000,
 );

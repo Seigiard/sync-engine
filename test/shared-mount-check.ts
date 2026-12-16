@@ -2,6 +2,8 @@ import { strict as assert } from "node:assert";
 import { resolve } from "node:path";
 import { Array as Arr, Clock, Config, Console, Effect, Schema, String as Str } from "effect";
 
+import { TestFailure } from "./test-failure.ts";
+
 // Host runner; the public API and filesystem operations execute in separate Linux containers.
 const project = Effect.runSync(Config.String("COMPOSE_PROJECT_NAME").pipe(Config.withDefault("opds49-52")));
 const identity = `${project}-lease-${process.pid}`;
@@ -9,46 +11,55 @@ const image = `${project}-engine-test`;
 const source = resolve(import.meta.dir, "../src");
 const mounts = ["--mount", `type=volume,src=${identity},dst=/derived`, "--mount", `type=bind,src=${source},dst=/app/src,readonly`];
 
-async function command(args: string[]) {
+const io = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({ try: run, catch: (cause) => TestFailure.make({ message: String(cause) }) }).pipe(Effect.uninterruptible);
+
+function command(args: string[]) {
   const child = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
-  const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  return { code, stdout: Str.trim(stdout), stderr: Str.trim(stderr) };
+  return Effect.all([io(() => child.exited), io(() => new Response(child.stdout).text()), io(() => new Response(child.stderr).text())], {
+    concurrency: "unbounded",
+  }).pipe(Effect.map(([code, stdout, stderr]) => ({ code, stdout: Str.trim(stdout), stderr: Str.trim(stderr) })));
 }
 
-async function successful(args: string[]) {
-  const result = await command(args);
-  assert.equal(result.code, 0, `${Arr.join(args, " ")}\n${result.stderr}`);
-  return result.stdout;
+function successful(args: string[]) {
+  return Effect.gen(function* () {
+    const result = yield* command(args);
+    yield* Effect.sync(() => assert.equal(result.code, 0, `${Arr.join(args, " ")}\n${result.stderr}`));
+    return result.stdout;
+  });
 }
 
-const now = () => Effect.runSync(Clock.currentTimeMillis);
-const log = (line: string) => Effect.runSync(Console.log(line));
 const Snapshot = Schema.Struct({ state: Schema.String, inode: Schema.Finite, saved: Schema.String });
 
-const imports = `import { Effect, Exit } from "effect"; import { stat, symlink } from "node:fs/promises"; import { acquireOutputTree, engineStatePath } from "/app/src/index.ts";`;
+const imports = `import { Console, Effect, Exit } from "effect"; import { stat, symlink } from "node:fs/promises"; import { acquireOutputTree, engineStatePath } from "/app/src/index.ts";`;
 const holder = `${imports}
-const release = await Effect.runPromise(acquireOutputTree("/derived", "/derived/.sync-engine"));
-await Bun.write("/derived/.sync-engine/saved", "Persistent engine state");
-console.log("LEASE_HELD");
-while (!(await Bun.file("/derived/release").exists())) await Bun.sleep(50);
-await release(); console.log("LEASE_RELEASED");`;
+await Effect.runPromise(Effect.gen(function* () {
+  const release = yield* acquireOutputTree("/derived", "/derived/.sync-engine");
+  yield* Effect.promise(() => Bun.write("/derived/.sync-engine/saved", "Persistent engine state"));
+  yield* Console.log("LEASE_HELD");
+  while (!(yield* Effect.promise(() => Bun.file("/derived/release").exists()))) yield* Effect.sleep("50 millis");
+  yield* Effect.promise(release);
+  yield* Console.log("LEASE_RELEASED");
+}));`;
 
-try {
+const main = Effect.gen(function* () {
   // #given one volume and an actual Linux owner whose stdin retains the flock child
-  await successful(["docker", "volume", "create", identity]);
-  await successful(["docker", "run", "-d", "--name", identity, "--label", `com.docker.compose.project=${project}`, ...mounts, image, "bun", "-e", holder]);
-  const deadline = now() + 10_000;
+  yield* successful(["docker", "volume", "create", identity]);
+  yield* successful(["docker", "run", "-d", "--name", identity, "--label", `com.docker.compose.project=${project}`, ...mounts, image, "bun", "-e", holder]);
+  const deadline = (yield* Clock.currentTimeMillis) + 10_000;
   while (true) {
-    const logs = await successful(["docker", "logs", identity]);
+    const logs = yield* successful(["docker", "logs", identity]);
     if (Str.includes("LEASE_HELD")(logs)) break;
-    assert.equal(await successful(["docker", "inspect", "--format", "{{.State.Running}}", identity]), "true", logs);
-    assert.ok(now() < deadline, "Owner did not reach its acquisition handshake in 10 seconds");
-    await Bun.sleep(100);
+    const running = yield* successful(["docker", "inspect", "--format", "{{.State.Running}}", identity]);
+    yield* Effect.sync(() => assert.equal(running, "true", logs));
+    const currentTime = yield* Clock.currentTimeMillis;
+    yield* Effect.sync(() => assert.ok(currentTime < deadline, "Owner did not reach its acquisition handshake in 10 seconds"));
+    yield* Effect.sleep("100 millis");
   }
-  log("shared-mount: first container owns the configured DATA state area");
+  yield* Console.log("shared-mount: first container owns the configured DATA state area");
 
   // #when a second container mounts that volume under an alias and tries to acquire ownership
-  const contender = await command([
+  const contender = yield* command([
     "docker",
     "run",
     "--rm",
@@ -57,22 +68,38 @@ try {
     "bun",
     "-e",
     `${imports}
-await symlink("/derived", "/alias");
-const state = await Effect.runPromise(engineStatePath("/alias", "/alias/.sync-engine"));
-const inode = (await stat(state + "/lock")).ino;
-const exit = await Effect.runPromiseExit(acquireOutputTree("/alias", "/alias/.sync-engine"));
-if (Exit.isSuccess(exit)) { await exit.value(); process.exit(2); }
-console.log(JSON.stringify({state,inode,saved:await Bun.file(state + "/saved").text()}));
-process.exit(73);`,
+await Effect.runPromise(Effect.gen(function* () {
+  yield* Effect.promise(() => symlink("/derived", "/alias"));
+  const state = yield* engineStatePath("/alias", "/alias/.sync-engine");
+  const inode = (yield* Effect.promise(() => stat(state + "/lock"))).ino;
+  const exit = yield* Effect.exit(acquireOutputTree("/alias", "/alias/.sync-engine"));
+  if (Exit.isSuccess(exit)) {
+    yield* Effect.promise(exit.value);
+    yield* Effect.sync(() => process.exit(2));
+  }
+  const saved = yield* Effect.promise(() => Bun.file(state + "/saved").text());
+  yield* Console.log(JSON.stringify({ state, inode, saved }));
+  yield* Effect.sync(() => process.exit(73));
+}));`,
   ]);
-  assert.equal(contender.code, 73, contender.stderr);
-  const before = await Schema.decodePromise(Schema.fromJsonString(Snapshot))(contender.stdout);
-  assert.deepEqual({ state: before.state, saved: before.saved }, { state: "/derived/.sync-engine", saved: "Persistent engine state" });
-  log("shared-mount: alias contender was refused");
+  yield* Effect.sync(() => assert.equal(contender.code, 73, contender.stderr));
+  const before = yield* io(() => Schema.decodePromise(Schema.fromJsonString(Snapshot))(contender.stdout));
+  yield* Effect.sync(() =>
+    assert.deepEqual({ state: before.state, saved: before.saved }, { state: "/derived/.sync-engine", saved: "Persistent engine state" }),
+  );
+  yield* Console.log("shared-mount: alias contender was refused");
 
-  await successful(["docker", "exec", identity, "bun", "-e", 'await Bun.write("/derived/release", "release")']);
-  assert.equal(await successful(["docker", "wait", identity]), "0");
-  const after = await successful([
+  yield* successful([
+    "docker",
+    "exec",
+    identity,
+    "bun",
+    "-e",
+    'import { Effect } from "effect"; await Effect.runPromise(Effect.promise(() => Bun.write("/derived/release", "release"))) ',
+  ]);
+  const exited = yield* successful(["docker", "wait", identity]);
+  yield* Effect.sync(() => assert.equal(exited, "0"));
+  const after = yield* successful([
     "docker",
     "run",
     "--rm",
@@ -81,18 +108,34 @@ process.exit(73);`,
     "bun",
     "-e",
     `${imports}
-await symlink("/derived", "/alias");
-const release = await Effect.runPromise(acquireOutputTree("/alias", "/alias/.sync-engine"));
-const state = await Effect.runPromise(engineStatePath("/alias", "/alias/.sync-engine"));
-console.log(JSON.stringify({state,inode:(await stat(state + "/lock")).ino,saved:await Bun.file(state + "/saved").text()}));
-await release();`,
+await Effect.runPromise(Effect.gen(function* () {
+  yield* Effect.promise(() => symlink("/derived", "/alias"));
+  const release = yield* acquireOutputTree("/alias", "/alias/.sync-engine");
+  const state = yield* engineStatePath("/alias", "/alias/.sync-engine");
+  const inode = (yield* Effect.promise(() => stat(state + "/lock"))).ino;
+  const saved = yield* Effect.promise(() => Bun.file(state + "/saved").text());
+  yield* Console.log(JSON.stringify({ state, inode, saved }));
+  yield* Effect.promise(release);
+}));`,
   ]);
   // #then a recreated container acquires the same inode and retains state bytes on that mount
-  assert.deepEqual(await Schema.decodePromise(Schema.fromJsonString(Schema.Unknown))(after), before);
-  log("shared-mount: recreated container acquired the same inode and retained state; PASS");
-} finally {
-  await command(["docker", "exec", identity, "bun", "-e", 'await Bun.write("/derived/release", "release")']);
-  await command(["docker", "stop", "-t", "10", identity]);
-  await command(["docker", "rm", identity]);
-  await successful(["docker", "volume", "rm", identity]);
-}
+  const decodedAfter = yield* io(() => Schema.decodePromise(Schema.fromJsonString(Schema.Unknown))(after));
+  yield* Effect.sync(() => assert.deepEqual(decodedAfter, before));
+  yield* Console.log("shared-mount: recreated container acquired the same inode and retained state; PASS");
+});
+
+const cleanup = Effect.gen(function* () {
+  yield* command([
+    "docker",
+    "exec",
+    identity,
+    "bun",
+    "-e",
+    'import { Effect } from "effect"; await Effect.runPromise(Effect.promise(() => Bun.write("/derived/release", "release"))) ',
+  ]);
+  yield* command(["docker", "stop", "-t", "10", identity]);
+  yield* command(["docker", "rm", identity]);
+  yield* successful(["docker", "volume", "rm", identity]);
+});
+
+await Effect.runPromise(main.pipe(Effect.ensuring(cleanup.pipe(Effect.orDie))));
