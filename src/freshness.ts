@@ -223,7 +223,10 @@ function openFreshnessEffect<W, E, R>(options: OpenFreshnessOptions<W, E, R>, st
   });
 }
 
-/** Compose under the output lease with `openFreshness(options, statePath)` or `openFreshness(statePath)(options)`. */
+/**
+ * Compose under the output lease with `openFreshness(options, statePath)` or `openFreshness(statePath)(options)`.
+ * Persistence describes completed work, never the queue.
+ */
 export const openFreshness: {
   (statePath: string): <W, E, R>(options: OpenFreshnessOptions<W, E, R>) => OpenFreshnessEffect<W, E, R>;
   <W, E, R>(options: OpenFreshnessOptions<W, E, R>, statePath: string): OpenFreshnessEffect<W, E, R>;
