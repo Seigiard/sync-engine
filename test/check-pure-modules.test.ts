@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { String as Str } from "effect";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -22,6 +23,8 @@ async function checkFixture(module: PureModule, fixture: string): Promise<CheckR
   try {
     await mkdir(dirname(checkerPath), { recursive: true });
     await cp(join(root, "scripts", "check-pure-modules.ts"), checkerPath);
+    // The checker imports effect; the copy resolves it from the repository instead of auto-installing it.
+    await symlink(join(root, "node_modules"), join(temporaryRoot, "node_modules"));
     for (const pureModule of pureModules) {
       const fixtureSource = pureModule === module ? source : await readFile(join(fixtureDirectory, "empty.ts"), "utf8");
       await Bun.write(join(temporaryRoot, pureModule), fixtureSource);
@@ -47,7 +50,7 @@ for (const module of pureModules) {
     expect({
       exitCode: result.exitCode,
       stdout: result.stdout,
-      reportsRuntimeDependency: result.stderr.includes('pure module imports runtime dependency "node:fs/promises"'),
+      reportsRuntimeDependency: Str.includes('pure module imports runtime dependency "node:fs/promises"')(result.stderr),
     }).toEqual({
       exitCode: 1,
       stdout: "",
@@ -63,7 +66,7 @@ for (const module of pureModules) {
     expect({
       exitCode: result.exitCode,
       stdout: result.stdout,
-      reportsRuntimeDependency: result.stderr.includes('pure module imports runtime dependency "node:fs/promises"'),
+      reportsRuntimeDependency: Str.includes('pure module imports runtime dependency "node:fs/promises"')(result.stderr),
     }).toEqual({
       exitCode: 1,
       stdout: "",
@@ -80,7 +83,7 @@ test("the checker preserves static import rejection", async () => {
   expect({
     exitCode: result.exitCode,
     stdout: result.stdout,
-    reportsRuntimeDependency: result.stderr.includes('pure module imports runtime dependency "node:fs/promises"'),
+    reportsRuntimeDependency: Str.includes('pure module imports runtime dependency "node:fs/promises"')(result.stderr),
   }).toEqual({
     exitCode: 1,
     stdout: "",
@@ -96,7 +99,7 @@ test("the checker preserves dynamic import rejection", async () => {
   expect({
     exitCode: result.exitCode,
     stdout: result.stdout,
-    reportsRuntimeDependency: result.stderr.includes('pure module imports runtime dependency "node:fs/promises"'),
+    reportsRuntimeDependency: Str.includes('pure module imports runtime dependency "node:fs/promises"')(result.stderr),
   }).toEqual({
     exitCode: 1,
     stdout: "",
@@ -112,7 +115,7 @@ test("the checker preserves require rejection", async () => {
   expect({
     exitCode: result.exitCode,
     stdout: result.stdout,
-    reportsRuntimeDependency: result.stderr.includes('pure module imports runtime dependency "node:fs/promises"'),
+    reportsRuntimeDependency: Str.includes('pure module imports runtime dependency "node:fs/promises"')(result.stderr),
   }).toEqual({
     exitCode: 1,
     stdout: "",
@@ -141,5 +144,33 @@ test("the checker accepts an allowed pure relative import", async () => {
     exitCode: 0,
     stdout: "Pure module dependency check passed: src/live-machine.ts, src/source-snapshot.ts, src/freshness-codec.ts\n",
     stderr: "",
+  });
+});
+
+test("the checker accepts a pure Effect module", async () => {
+  // #given an import of effect/Array, a module of pure functions over plain data
+  const result = await checkFixture("src/live-machine.ts", "pure-effect-module-import.ts");
+  // #when the real pure-module checker runs from the repository root
+  // #then it accepts the dependency
+  expect(result).toEqual({
+    exitCode: 0,
+    stdout: "Pure module dependency check passed: src/live-machine.ts, src/source-snapshot.ts, src/freshness-codec.ts\n",
+    stderr: "",
+  });
+});
+
+test("the checker rejects the root Effect entry", async () => {
+  // #given an import from the root "effect" entry, which carries the Effect runtime
+  const result = await checkFixture("src/live-machine.ts", "root-effect-import.ts");
+  // #when the real pure-module checker runs from the repository root
+  // #then it rejects the runtime dependency
+  expect({
+    exitCode: result.exitCode,
+    stdout: result.stdout,
+    reportsRuntimeDependency: Str.includes('pure module imports runtime dependency "effect"')(result.stderr),
+  }).toEqual({
+    exitCode: 1,
+    stdout: "",
+    reportsRuntimeDependency: true,
   });
 });
