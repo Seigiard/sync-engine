@@ -12,6 +12,10 @@ pre-commit:
       glob: '**/*.{ts,tsx,js,jsx,mjs,cjs}'
       run: bunx --no-install oxlint --fix --deny-warnings {staged_files}
       stage_fixed: true
+    - name: format
+      glob: '{src,test,scripts}/**/*.{ts,tsx,js,jsx,mjs,cjs}'
+      run: bunx --no-install oxfmt {staged_files}
+      stage_fixed: true
     - name: typecheck
       glob: '**/*.{ts,tsx}'
       run: bun run typecheck
