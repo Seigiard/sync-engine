@@ -34,12 +34,12 @@
   },
   "devDependencies": {
     "@effect/tsgo": "0.78.0",
-    "@types/bun": "1.3.14",
+    "@types/bun": "1.4.5",
     "effect": "4.0.1",
     "fallow": "3.58.0",
-    "lefthook": "2.2.1",
+    "lefthook": "2.3.2",
     "oxfmt": "0.83.0",
-    "oxlint": "1.87.0",
+    "oxlint": "1.97.0",
     "typescript": "7.0.2"
   },
   "publishConfig": {
