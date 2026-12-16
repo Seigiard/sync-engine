@@ -78,20 +78,15 @@ export function openFreshness<W, E, R>(
         }
       }).pipe(Effect.uninterruptible);
 
-    const writeRecords = (text: string) =>
-      Effect.gen(function* () {
-        yield* io(() => writeFile(`${path}.tmp`, text));
-        yield* io(() => rename(`${path}.tmp`, path));
-      });
-    // Saves run one at a time, and each writes the records as they stood when it was requested.
+    const writeRecords = Effect.gen(function* () {
+      const text = yield* attempt(() => encodeFreshnessRecords(records));
+      yield* io(() => writeFile(`${path}.tmp`, text));
+      yield* io(() => rename(`${path}.tmp`, path));
+    });
+    // Saves run one at a time. The semaphore does not serve waiters in arrival order, so each save encodes the
+    // records when it holds the permit: a later save can never be overwritten by an older snapshot.
     const saving = yield* Semaphore.make(1);
-    const save =
-      options.freshness === undefined
-        ? Effect.void
-        : attempt(() => encodeFreshnessRecords(records)).pipe(
-            Effect.flatMap((text) => Semaphore.withPermit(saving, writeRecords(text))),
-            Effect.uninterruptible,
-          );
+    const save = options.freshness === undefined ? Effect.void : Semaphore.withPermit(saving, writeRecords).pipe(Effect.uninterruptible);
     const identity = (descriptor: ResultDescriptor) => encodeResultIdentity(descriptor);
     const invalidateKey = (key: string) => {
       records.delete(key);
