@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Cause, Deferred, Effect, Exit, Scope } from "effect";
 import { createWorkScheduler, openSynchronization, runInitialPass } from "../src/index.ts";
+import { TestFailure } from "./test-failure.ts";
 
-const io = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (cause) => new Error(String(cause)) }).pipe(Effect.uninterruptible);
+const io = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 
 test("pending equivalent publication moves behind the work that invalidated it", async () => {
   // #given a required result which does not exist yet
@@ -268,7 +270,7 @@ test("submit on a closed standalone scheduler interrupts", async () => {
   const scheduler = await Effect.runPromise(createWorkScheduler<string, never, never>({ handle: () => Effect.succeed([]) }).pipe(Scope.provide(scope)));
   await Effect.runPromise(Scope.close(scope, Exit.void));
   // #when work is submitted after close
-  const submitted = await Effect.runPromise(Effect.exit(scheduler.submit(["late"])));
+  const submitted = await Effect.runPromiseExit(scheduler.submit(["late"]));
   // #then admission is interrupted instead of succeeding
   expect(Exit.isFailure(submitted) && submitted.cause.reasons.some((reason) => reason._tag === "Interrupt")).toBe(true);
 });

@@ -22,6 +22,8 @@ Compose bind-mounts `src`, `test`, `scripts`, `tsconfig.json`, `bunfig.toml`, `.
 
 Host-safe, after `bun install`: `bun run lint`, `bun run format` (oxfmt writes in place), `bun run typecheck`, `bun run fallow`, `mise run check:repo`. The model check is the one test free of `flock`, and the calibration baseline runs it on the host: `bun scripts/calibrate-live-model.ts --only none`.
 
+`bun run typecheck` runs TypeScript 7 through `effect-tsgo` (`@effect/tsgo`), which adds the Effect language-service rules configured as the `@effect/language-service` plugin in `tsconfig.json`. Effect errors, warnings and suggestions all fail it. Fix a finding in the code; each rule's page is in `node_modules/@effect/tsgo/docs/rules/`. `effect-tsgo` replaces `tsc` and `tsgo` rather than running beside them, so point an editor at `effect-tsgo tsc --lsp --stdio`.
+
 `bun install` installs Lefthook from `lefthook.yml` in Git checkouts. Before commit, it scans staged changes for secrets and typos, lints and formats staged code with Oxlint and oxfmt, re-stages fixes, and runs the full typecheck when TypeScript is staged. Before push, it runs the whole-project checks that need no Docker. Installs without `.git`, including Docker builds and published-package installs, skip hook setup. The full test suite uses the Docker commands above.
 
 Manual checks:
@@ -33,7 +35,7 @@ Before changing publication or releasing a version, read `docs/releases.md` for 
 
 ### Exceptions and generated files
 
-- Lint rules stay on. An exception covers one path and one rule, states its reason beside it, and needs a human decision. Existing ones: MD013 in `.rumdl.toml`, DL3018 in `Dockerfile`.
+- Lint rules stay on. An exception covers one path and one rule, states its reason beside it, and needs a human decision. Existing ones: MD013 in `.rumdl.toml`, DL3018 in `Dockerfile`. A changed `diagnosticSeverity` or a per-file `overrides` entry in the `tsconfig.json` plugin is such an exception.
 - `fallow-baseline.json` (dead code) and `fallow-health-baseline.json` (function complexity, counted per file) list findings that predate fallow; new findings fail the build. Regenerate them with `bunx fallow dead-code --no-baseline --save-baseline fallow-baseline.json` and `bunx fallow health --complexity --no-baseline --save-baseline fallow-health-baseline.json` only to shrink them; growing them needs a human decision.
 - `bun.lock` changes only through `bun install` or `bun add`.
 

@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Cause, Effect, Exit } from "effect";
 import { openLiveSynchronization, openSynchronization, type LiveSynchronization } from "../src/index.ts";
+import { TestFailure } from "./test-failure.ts";
 
-const io = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (cause) => new Error(String(cause)) }).pipe(Effect.uninterruptible);
+const io = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 type BoundCleanup = (outputs: readonly string[]) => Effect.Effect<boolean, Error>;
 
 test("scope shutdown closes pass admission before awaiting a started publication and restart replays it", async () => {
@@ -41,7 +43,7 @@ test("scope shutdown closes pass admission before awaiting a started publication
       Effect.gen(function* () {
         const session = yield* openLiveSynchronization(options);
         opened.resolve(session);
-        yield* Effect.never;
+        return yield* Effect.never;
       }),
     ),
     { signal: controller.signal },
@@ -180,7 +182,7 @@ test("shutdown joins an admitted cleanup handler before releasing output ownersh
       Effect.gen(function* () {
         const session = yield* openLiveSynchronization(options);
         opened.resolve(session);
-        yield* Effect.never;
+        return yield* Effect.never;
       }),
     ),
     { signal: controller.signal },

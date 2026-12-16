@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Cause, Effect, Exit, Scope } from "effect";
 import { openFreshness, openSynchronization, removeAssociatedOutputs, runInitialPass, type InitialPass } from "../src/index.ts";
+import { TestFailure } from "./test-failure.ts";
 
-const io = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (cause) => new Error(String(cause)) }).pipe(Effect.uninterruptible);
+const io = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 const ancient = new Date("2020-01-01T00:00:00Z");
 
 test("a new engine instance reuses a successfully published result without rewriting it", async () => {
@@ -203,7 +205,7 @@ test.each([
         io(async () => {
           await Bun.write(join(outputPath, "note"), "Unfinished publication");
           entered();
-        }).pipe(Effect.andThen(mode === "failure" ? Effect.fail(new Error("Cannot finish")) : Effect.never)),
+        }).pipe(Effect.andThen(mode === "failure" ? Effect.fail(new TestFailure({ message: "Cannot finish" })) : Effect.never)),
     };
     // #when output is written but required work fails or gets interrupted before success
     const running = Effect.runPromiseExit(
@@ -252,7 +254,7 @@ test("a required dependent failure leaves the successful upstream eligible for r
             .handle(work)
             .pipe(Effect.as(["dependent"]))
         : fail
-          ? Effect.fail(new Error("Dependent failed"))
+          ? Effect.fail(new TestFailure({ message: "Dependent failed" }))
           : io(async () => {
               await Bun.write(join(outputPath, "dependent"), await readFile(join(outputPath, "note"), "utf8"));
               return [] as string[];
