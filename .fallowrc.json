@@ -8,7 +8,8 @@
   // util-linux flock is provided by the OS (the test image installs it), not by a package.
   "ignoreBinaries": ["flock"],
   "baselines": {
-    "deadCode": "fallow-baseline.json"
+    "deadCode": "fallow-baseline.json",
+    "health": "fallow-health-baseline.json"
   },
   "duplicates": {
     // Hide pair-only clones; focus on widespread copy-paste.

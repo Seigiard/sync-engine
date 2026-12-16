@@ -9,3 +9,4 @@ services:
       - ./bunfig.toml:/app/bunfig.toml:ro
       - ./.fallowrc.json:/app/.fallowrc.json:ro
       - ./fallow-baseline.json:/app/fallow-baseline.json:ro
+      - ./fallow-health-baseline.json:/app/fallow-health-baseline.json:ro
