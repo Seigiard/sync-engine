@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { isAbsolute, join, normalize } from "node:path";
 import { Array as Arr, Effect, Schema, Semaphore, String as Str } from "effect";
+import { dual } from "effect/Function";
 import {
   decodeFreshnessRecords,
   decodeResultIdentity,
@@ -56,11 +57,23 @@ function checkedPath(root: string, path: string) {
   return join(root, path);
 }
 
-/** Compose under the output lease. Persistence describes completed work, never the queue. */
-export function openFreshness<W, E, R>(
-  options: WorkOptions<W, E, R> & { readonly sourcePath: string; readonly outputPath: string; readonly freshness?: FreshnessOptions<W> },
-  statePath: string,
-) {
+type OpenFreshnessOptions<W, E, R> = WorkOptions<W, E, R> & {
+  readonly sourcePath: string;
+  readonly outputPath: string;
+  readonly freshness?: FreshnessOptions<W>;
+};
+
+interface OpenFreshnessHandle<W, E, R> {
+  readonly beginBatch: Effect.Effect<void>;
+  readonly invalidateWork: (work: readonly W[]) => Effect.Effect<void, FreshnessFailed>;
+  readonly invalidate: (input?: WorkInput) => Effect.Effect<void, FreshnessFailed>;
+  readonly handle: (work: W, cleanup?: OutputCleanup) => Effect.Effect<readonly W[], E | FreshnessFailed, R>;
+  readonly commit: Effect.Effect<void, FreshnessFailed>;
+}
+
+type OpenFreshnessEffect<W, E, R> = Effect.Effect<OpenFreshnessHandle<W, E, R>, FreshnessFailed>;
+
+function openFreshnessEffect<W, E, R>(options: OpenFreshnessOptions<W, E, R>, statePath: string): OpenFreshnessEffect<W, E, R> {
   return Effect.gen(function* () {
     const records = new Map<string, string>();
     const candidates = new Map<string, { descriptor: ResultDescriptor; stamp: string; revision: number }>();
@@ -210,3 +223,9 @@ export function openFreshness<W, E, R>(
     };
   });
 }
+
+/** Compose under the output lease with `openFreshness(options, statePath)` or `openFreshness(statePath)(options)`. */
+export const openFreshness: {
+  (statePath: string): <W, E, R>(options: OpenFreshnessOptions<W, E, R>) => OpenFreshnessEffect<W, E, R>;
+  <W, E, R>(options: OpenFreshnessOptions<W, E, R>, statePath: string): OpenFreshnessEffect<W, E, R>;
+} = dual(2, openFreshnessEffect);

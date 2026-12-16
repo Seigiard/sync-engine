@@ -1,4 +1,5 @@
 import * as Arr from "effect/Array";
+import { dual } from "effect/Function";
 
 export interface SourceEntry {
   readonly path: string;
@@ -7,7 +8,11 @@ export interface SourceEntry {
   readonly mtimeMs: number;
 }
 
-export function differences(before: readonly SourceEntry[], after: readonly SourceEntry[]): string[] {
+/** Returns changed paths with `differences(before, after)` or, data-last, `differences(after)(before)`. */
+export const differences: {
+  (before: readonly SourceEntry[], after: readonly SourceEntry[]): string[];
+  (after: readonly SourceEntry[]): (before: readonly SourceEntry[]) => string[];
+} = dual(2, (before: readonly SourceEntry[], after: readonly SourceEntry[]): string[] => {
   const previous = new Map(Arr.map(before, (entry) => [entry.path, entry] as const));
   const changed = new Set<string>();
   for (const entry of after) {
@@ -18,4 +23,4 @@ export function differences(before: readonly SourceEntry[], after: readonly Sour
   }
   for (const path of previous.keys()) changed.add(path);
   return [...changed];
-}
+});

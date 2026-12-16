@@ -183,6 +183,7 @@ The output lease serializes retained-state access. `FreshnessFailed` reports
 source/output-check and state-read/write failures. `openFreshness` is the adapter
 for other engine compositions; give it the engine-owned state directory while
 holding the output lease, then use its handle, invalidation and commit operations.
+It also supports data-last composition as `openFreshness(statePath)(options)`.
 
 By default, freshness is stored in a sibling directory named
 `.sync-engine-state-<digest>`, using the canonical output path's full SHA256.
