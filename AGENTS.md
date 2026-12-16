@@ -8,7 +8,9 @@ This file provides guidance to coding agents working with code in this repositor
 
 ## Commands
 
-The output lease spawns Linux `flock` (util-linux), which macOS lacks. Without it, `bun test` stops at the `test/flock-guard.ts` preload and prints the Docker commands. Run the suite in Docker; CI (`.github/workflows/test.yml`) runs the same command on every PR and push to `main`:
+`mise run check` runs every check, and a change is done when it passes. CI (`.github/workflows/test.yml`) runs the same task on every PR, push to `main`, and weekly. It has two halves: `check:suite` runs `bun run check` in the Linux test image, and `check:repo` runs the scanners pinned in `mise.toml`. Run `mise install` once per checkout.
+
+The output lease spawns Linux `flock` (util-linux), which macOS lacks. Without it, `bun test` stops at the `test/flock-guard.ts` preload and prints the Docker commands. Run the suite in Docker:
 
 ```sh
 docker compose -f docker-compose.test.yml run --rm --build engine-test                      # bun run check
@@ -16,11 +18,11 @@ docker compose -f docker-compose.test.yml run --rm engine-test bun test test/wor
 docker compose -f docker-compose.test.yml run --rm engine-test bun test test/live.test.ts -t "<name>"
 ```
 
-Compose bind-mounts `src`, `test`, `scripts`, `tsconfig.json` and `bunfig.toml`; pass `--build` after a change to `package.json` or `bun.lock`.
+Compose bind-mounts `src`, `test`, `scripts`, `tsconfig.json`, `bunfig.toml`, `.fallowrc.json` and `fallow-baseline.json`; pass `--build` after a change to `package.json` or `bun.lock`.
 
-Host-safe, after `bun install`: `bun run lint`, `bun run typecheck`. The model check is the one test free of `flock`, and the calibration baseline runs it on the host: `bun scripts/calibrate-live-model.ts --only none`.
+Host-safe, after `bun install`: `bun run lint`, `bun run typecheck`, `bun run fallow`, `mise run check:repo`. The model check is the one test free of `flock`, and the calibration baseline runs it on the host: `bun scripts/calibrate-live-model.ts --only none`.
 
-`bun install` installs Lefthook from `lefthook.yml` in Git checkouts. Before commit, it lints staged code with Oxlint, re-stages fixes, and runs the full typecheck when TypeScript is staged. Installs without `.git`, including Docker builds and published-package installs, skip hook setup. The full test suite uses the Docker commands above.
+`bun install` installs Lefthook from `lefthook.yml` in Git checkouts. Before commit, it scans staged changes for secrets and typos, lints staged code with Oxlint, re-stages fixes, and runs the full typecheck when TypeScript is staged. Before push, it runs the whole-project checks that need no Docker. Installs without `.git`, including Docker builds and published-package installs, skip hook setup. The full test suite uses the Docker commands above.
 
 Manual checks:
 
@@ -28,6 +30,12 @@ Manual checks:
 - `bun scripts/verify-pack.ts` verifies the packed tarball from a clean checkout. Run it before a release.
 
 Before changing publication or releasing a version, read `docs/releases.md` for the staged-publishing procedure and its verification criteria.
+
+### Exceptions and generated files
+
+- Lint rules stay on. An exception covers one path and one rule, states its reason beside it, and needs a human decision. Existing ones: MD013 in `.rumdl.toml`, DL3018 in `Dockerfile`.
+- `fallow-baseline.json` lists dead-code findings that predate fallow; new findings fail the build. Regenerate it with `bunx fallow dead-code --no-baseline --save-baseline fallow-baseline.json` only to shrink it; growing it needs a human decision.
+- `bun.lock` changes only through `bun install` or `bun add`.
 
 ## Architecture
 
