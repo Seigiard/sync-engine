@@ -9,6 +9,7 @@
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Array as Arr, Config, ConfigProvider, Console, Effect, Option, String as Str, pipe } from "effect";
 
 interface Mutation {
   readonly id: string;
@@ -207,21 +208,12 @@ const argument = (name: string) => {
   const index = process.argv.indexOf(name);
   return index === -1 ? undefined : process.argv[index + 1];
 };
-const fail = (message: string): never => {
-  console.error(message);
-  process.exit(2);
-};
-const depth = argument("--depth") ?? process.env.LIVE_MODEL_DEPTH ?? "10";
-if (!/^[1-9]\d*$/.test(depth)) fail(`--depth must be a positive integer, got ${depth}`);
-const parallelText = argument("--parallel") ?? "3";
-if (!/^[1-9]\d*$/.test(parallelText)) fail(`--parallel must be a positive integer, got ${parallelText}`);
-const parallel = Number(parallelText);
-const only = argument("--only")?.split(",");
-const known = new Set(["none", ...mutations.map((mutation) => mutation.id)]);
-const unknown = (only ?? []).filter((id) => !known.has(id));
-if (unknown.length > 0) fail(`unknown --only ids: ${unknown.join(", ")}; known: ${[...known].join(", ")}`);
+const fail = (message: string) => Console.error(message).pipe(Effect.andThen(Effect.sync(() => process.exit(2))));
+const requirePositiveInteger = (flag: string, text: string): Effect.Effect<void> =>
+  /^[1-9]\d*$/.test(text) ? Effect.void : fail(`${flag} must be a positive integer, got ${text}`);
 const root = resolve(import.meta.dir, "..");
 const machinePath = "src/live-machine.ts";
+const anchorMatches = (source: string, mutation: Mutation) => Str.split(source, mutation.search).length - 1;
 
 interface Outcome {
   readonly id: string;
@@ -234,7 +226,14 @@ interface Outcome {
   readonly tail: string;
 }
 
-async function run(mutation: Mutation | null): Promise<Outcome> {
+async function writeMutation(workspace: string, mutation: Mutation) {
+  const source = await readFile(join(root, machinePath), "utf8");
+  const matches = anchorMatches(source, mutation);
+  if (matches !== 1) throw new Error(`${mutation.id}: anchor matched ${matches} times`);
+  await writeFile(join(workspace, machinePath), Str.replace(mutation.search, mutation.replace)(source));
+}
+
+async function run(mutation: Mutation | null, depth: string): Promise<Outcome> {
   const workspace = await mkdtemp(join(tmpdir(), "live-model-calibration-"));
   try {
     await mkdir(join(workspace, "test"));
@@ -242,12 +241,7 @@ async function run(mutation: Mutation | null): Promise<Outcome> {
     await cp(join(root, "test/live-machine.test.ts"), join(workspace, "test/live-machine.test.ts"));
     await cp(join(root, "package.json"), join(workspace, "package.json"));
     await symlink(join(root, "node_modules"), join(workspace, "node_modules"));
-    if (mutation !== null) {
-      const source = await readFile(join(root, machinePath), "utf8");
-      const matches = source.split(mutation.search).length - 1;
-      if (matches !== 1) throw new Error(`${mutation.id}: anchor matched ${matches} times`);
-      await writeFile(join(workspace, machinePath), source.replace(mutation.search, mutation.replace));
-    }
+    if (mutation !== null) await writeMutation(workspace, mutation);
     const startedAt = performance.now();
     const child = Bun.spawn(["bun", "test", "test/live-machine.test.ts"], {
       cwd: workspace,
@@ -258,9 +252,14 @@ async function run(mutation: Mutation | null): Promise<Outcome> {
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     const seconds = Number(((performance.now() - startedAt) / 1000).toFixed(1));
     const output = stdout + stderr;
-    const named = [...new Set([...output.matchAll(/\[([A-Z]\d)\]/g)].map((match) => match[1]!))].sort();
+    const named = pipe(
+      Arr.fromIterable(Str.matchAll(/\[([A-Z]\d)\]/g)(output)),
+      Arr.map((match) => match[1]!),
+      Arr.dedupe,
+      Arr.sort(Str.Order),
+    );
     const red = code !== 0;
-    const tail = output.trim().split("\n").slice(-25).join("\n");
+    const tail = pipe(output, Str.trim, Str.split("\n"), Arr.takeRight(25), Arr.join("\n"));
     if (mutation === null) return { id: "baseline", name: "unmutated reducer", expect: "-", red, named, seconds, ok: !red, tail };
     return { id: mutation.id, name: mutation.name, expect: mutation.expect, red, named, seconds, ok: red && named.includes(mutation.expect), tail };
   } finally {
@@ -268,38 +267,83 @@ async function run(mutation: Mutation | null): Promise<Outcome> {
   }
 }
 
-const baseline = process.argv.includes("--no-baseline") ? [] : [null];
-const selected = mutations.filter((mutation) => only === undefined || only.includes(mutation.id));
-const source = await readFile(join(root, machinePath), "utf8");
-const broken = selected.filter((mutation) => source.split(mutation.search).length - 1 !== 1).map((mutation) => mutation.id);
-if (broken.length > 0) fail(`anchors that do not match the reducer exactly once: ${broken.join(", ")}`);
-if (process.argv.includes("--dry-run")) {
-  console.log(`anchors ok: ${selected.map((mutation) => mutation.id).join(", ")}`);
-  process.exit(0);
-}
-const queue: (Mutation | null)[] = [...baseline, ...selected];
-const expected = queue.length;
-if (expected === 0) fail("nothing selected to run");
-const outcomes: Outcome[] = [];
-await Promise.all(
-  Array.from({ length: parallel }, async () => {
-    for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-      const outcome = await run(next);
-      outcomes.push(outcome);
-      if (!outcome.ok) console.log(`--- ${outcome.id} output tail\n${outcome.tail}\n---`);
-      console.log(
-        `${outcome.id}\t${outcome.red ? "RED" : "GREEN"}\texpected ${outcome.expect}\tnamed ${outcome.named.join(",") || "-"}\t${outcome.seconds}s\t${outcome.ok ? "ok" : "NOT CALIBRATED"}\t${outcome.name}`,
-      );
-    }
-  }),
-);
-const order = (id: string) => (id === "baseline" ? 0 : Number(id.slice(1)));
-outcomes.sort((left, right) => order(left.id) - order(right.id));
-console.log(`\n| Mutation | Result | Expected | Named | Seconds | Calibrated |\n| --- | --- | --- | --- | --- | --- |`);
-for (const outcome of outcomes)
-  console.log(
-    `| ${outcome.id} ${outcome.name} | ${outcome.red ? "RED" : "GREEN"} | ${outcome.expect} | ${outcome.named.join(", ") || "-"} | ${outcome.seconds} | ${outcome.ok ? "yes" : "NO"} |`,
+const readOptions = Effect.gen(function* () {
+  const depthVariable = yield* Config.option(Config.String("LIVE_MODEL_DEPTH"));
+  const depth = argument("--depth") ?? Option.getOrElse(depthVariable, () => "10");
+  yield* requirePositiveInteger("--depth", depth);
+  const parallelText = argument("--parallel") ?? "3";
+  yield* requirePositiveInteger("--parallel", parallelText);
+  const only = Option.map(Option.fromUndefinedOr(argument("--only")), Str.split(","));
+  const known = new Set(["none", ...Arr.map(mutations, (mutation) => mutation.id)]);
+  const unknown = Arr.filter(
+    Option.getOrElse(only, () => []),
+    (id) => !known.has(id),
   );
-console.log(`\ndepth ${depth}`);
-if (outcomes.length !== expected) fail(`ran ${outcomes.length} of ${expected} selected cases`);
-if (outcomes.some((outcome) => !outcome.ok)) process.exit(1);
+  if (unknown.length > 0) return yield* fail(`unknown --only ids: ${Arr.join(unknown, ", ")}; known: ${Arr.join(Arr.fromIterable(known), ", ")}`);
+  return { depth, parallel: Number(parallelText), only };
+});
+
+const checkAnchors = (selected: readonly Mutation[]) =>
+  Effect.gen(function* () {
+    const source = yield* Effect.promise(() => readFile(join(root, machinePath), "utf8"));
+    const broken = pipe(
+      selected,
+      Arr.filter((mutation) => anchorMatches(source, mutation) !== 1),
+      Arr.map((mutation) => mutation.id),
+    );
+    if (broken.length > 0) return yield* fail(`anchors that do not match the reducer exactly once: ${Arr.join(broken, ", ")}`);
+    if (process.argv.includes("--dry-run")) {
+      const selectedIds = Arr.map(selected, (mutation) => mutation.id);
+      yield* Console.log(`anchors ok: ${Arr.join(selectedIds, ", ")}`);
+      return yield* Effect.sync(() => process.exit(0));
+    }
+  });
+
+const progressLine = (outcome: Outcome) =>
+  `${outcome.id}\t${outcome.red ? "RED" : "GREEN"}\texpected ${outcome.expect}\tnamed ${Arr.join(outcome.named, ",") || "-"}\t${outcome.seconds}s\t${outcome.ok ? "ok" : "NOT CALIBRATED"}\t${outcome.name}`;
+
+const tableRow = (outcome: Outcome) =>
+  `| ${outcome.id} ${outcome.name} | ${outcome.red ? "RED" : "GREEN"} | ${outcome.expect} | ${Arr.join(outcome.named, ", ") || "-"} | ${outcome.seconds} | ${outcome.ok ? "yes" : "NO"} |`;
+
+const runQueue = (queue: (Mutation | null)[], depth: string, parallel: number) =>
+  Effect.gen(function* () {
+    const outcomes: Outcome[] = [];
+    const worker = Effect.gen(function* () {
+      for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+        const mutation = next;
+        const outcome = yield* Effect.promise(() => run(mutation, depth));
+        outcomes.push(outcome);
+        if (!outcome.ok) yield* Console.log(`--- ${outcome.id} output tail\n${outcome.tail}\n---`);
+        yield* Console.log(progressLine(outcome));
+      }
+    });
+    yield* Effect.all(Arr.replicate(worker, parallel), { concurrency: "unbounded", discard: true });
+    return outcomes;
+  });
+
+const order = (id: string) => (id === "baseline" ? 0 : Number(Str.slice(1)(id)));
+
+const report = (outcomes: Outcome[], expected: number, depth: string) =>
+  Effect.gen(function* () {
+    outcomes.sort((left, right) => order(left.id) - order(right.id));
+    yield* Console.log(`\n| Mutation | Result | Expected | Named | Seconds | Calibrated |\n| --- | --- | --- | --- | --- | --- |`);
+    yield* Effect.forEach(outcomes, (outcome) => Console.log(tableRow(outcome)), { concurrency: 1, discard: true });
+    yield* Console.log(`\ndepth ${depth}`);
+    if (outcomes.length !== expected) return yield* fail(`ran ${outcomes.length} of ${expected} selected cases`);
+    if (Arr.some(outcomes, (outcome) => !outcome.ok)) return yield* Effect.sync(() => process.exit(1));
+  });
+
+const program = Effect.gen(function* () {
+  const { depth, parallel, only } = yield* readOptions;
+  const selected = Arr.filter(mutations, (mutation) => Option.match(only, { onNone: () => true, onSome: (ids) => ids.includes(mutation.id) }));
+  yield* checkAnchors(selected);
+  const baseline = process.argv.includes("--no-baseline") ? [] : [null];
+  const queue: (Mutation | null)[] = [...baseline, ...selected];
+  const expected = queue.length;
+  if (expected === 0) return yield* fail("nothing selected to run");
+  const outcomes = yield* runQueue(queue, depth, parallel);
+  yield* report(outcomes, expected, depth);
+});
+
+// An empty LIVE_MODEL_DEPTH stays a value rather than a missing one, so the --depth check rejects it.
+await Effect.runPromise(program.pipe(Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ preserveEmptyStrings: true }))));
