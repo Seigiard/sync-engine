@@ -52,7 +52,7 @@ The live API is split in two, and the split is load-bearing:
 
 `test/live-machine.test.ts` is a bounded-exhaustive model check over every event sequence up to `LIVE_MODEL_DEPTH` (default 10, about 80 s). Violations name an invariant id, e.g. `[P1]`. It also asserts coverage goals, so a depth below 10 goes red on `missingGoals` while the reducer is sound.
 
-`scripts/calibrate-live-model.ts` applies named mutations to the reducer; each must turn the model check red on its expected invariant. Mutations anchor on exact reducer text. After editing `src/live-machine.ts`, run `bun scripts/calibrate-live-model.ts --dry-run` and re-anchor every mutation it reports.
+`scripts/calibrate-live-model.ts` applies named mutations to the reducer; each must turn the model check red on its expected invariant. Mutations anchor on exact reducer text. `bun run check` runs `bun run check:calibration` (the `--dry-run`), so an edit to `src/live-machine.ts`, formatting included, that breaks an anchor fails the build: re-anchor every mutation it reports, then run those mutations with `--only` to confirm each still turns the model check red.
 
 ## Agent skills
 

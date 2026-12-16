@@ -78,8 +78,8 @@ const mutations: readonly Mutation[] = [
     id: "M7",
     name: "the opening applies only payload that arrived during it (old slot)",
     expect: "F1",
-    search: `const commands: Command<C>[] = Payload.invalidates(state.owed) ?`,
-    replace: `const commands: Command<C>[] = phase.due === "arrived" && Payload.invalidates(state.owed) ?`,
+    search: `const commands: Command<C>[] = Payload.invalidates(state.owed)`,
+    replace: `const commands: Command<C>[] = phase.due === "arrived" && Payload.invalidates(state.owed)`,
   },
   {
     id: "M8",
@@ -108,8 +108,8 @@ const mutations: readonly Mutation[] = [
     id: "M11",
     name: "ticks while busy count as arrivals (round 9)",
     expect: "H1",
-    search: `return phase.tag === "running" || phase.tag === "waiting" ? {`,
-    replace: `return phase.tag !== "passing" ? {`,
+    search: `return phase.tag === "running" || phase.tag === "waiting"`,
+    replace: `return phase.tag !== "passing"`,
   },
   {
     id: "M12",
