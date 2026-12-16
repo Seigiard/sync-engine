@@ -138,14 +138,18 @@ export function startLiveSynchronizationWithHooks<W, E, R>(
         return fiber;
       });
 
-    // Starting activities first and settling Deferreds last means an inline-resumed waiter observes launched work.
-    const execute = (commands: readonly Command<Cause.Cause<Failure>>[]): Effect.Effect<Cause.Cause<E | FreshnessFailed> | null> =>
+    const launch = (commands: readonly Command<Cause.Cause<Failure>>[]): Effect.Effect<void> =>
       Effect.gen(function* () {
         for (const command of commands) {
           if (command.tag === "startAttempt") yield* startAttempt(command.attempt);
           if (command.tag === "startPass") yield* startPass(command.attempt, command.pass);
           if (command.tag === "closeAttempt") yield* track(closeAttempt(command.attempt, command.cause));
         }
+      });
+
+    /** Submits every invalidation to its attempt's open freshness and returns the first failure. */
+    const invalidate = (commands: readonly Command<Cause.Cause<Failure>>[]): Effect.Effect<Cause.Cause<E | FreshnessFailed> | null> =>
+      Effect.gen(function* () {
         let failure: Cause.Cause<E | FreshnessFailed> | null = null;
         for (const command of commands) {
           if (command.tag !== "invalidate") continue;
@@ -154,13 +158,25 @@ export function startLiveSynchronizationWithHooks<W, E, R>(
           const exit = yield* Effect.exit(synchronization.submit([], { force: command.force, changedPaths: command.paths }));
           if (Exit.isFailure(exit)) failure ??= exit.cause;
         }
-        for (const command of commands) {
-          if (command.tag === "settleCompletion") {
-            Deferred.doneUnsafe(completionFor(command.gen), settlement(command.exit));
-            for (const gen of completions.keys()) if (gen < state.ids.gen) completions.delete(gen);
-          }
-          if (command.tag === "settleReady") Deferred.doneUnsafe(ready, settlement(command.exit));
+        return failure;
+      });
+
+    const settle = (commands: readonly Command<Cause.Cause<Failure>>[]): void => {
+      for (const command of commands) {
+        if (command.tag === "settleCompletion") {
+          Deferred.doneUnsafe(completionFor(command.gen), settlement(command.exit));
+          for (const gen of completions.keys()) if (gen < state.ids.gen) completions.delete(gen);
         }
+        if (command.tag === "settleReady") Deferred.doneUnsafe(ready, settlement(command.exit));
+      }
+    };
+
+    // Starting activities first and settling Deferreds last means an inline-resumed waiter observes launched work.
+    const execute = (commands: readonly Command<Cause.Cause<Failure>>[]): Effect.Effect<Cause.Cause<E | FreshnessFailed> | null> =>
+      Effect.gen(function* () {
+        yield* launch(commands);
+        const failure = yield* invalidate(commands);
+        settle(commands);
         return failure;
       });
 
