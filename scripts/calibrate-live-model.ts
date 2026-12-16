@@ -226,22 +226,27 @@ interface Outcome {
   readonly tail: string;
 }
 
-async function writeMutation(workspace: string, mutation: Mutation) {
-  const source = await readFile(join(root, machinePath), "utf8");
-  const matches = anchorMatches(source, mutation);
-  if (matches !== 1) throw new Error(`${mutation.id}: anchor matched ${matches} times`);
-  await writeFile(join(workspace, machinePath), Str.replace(mutation.search, mutation.replace)(source));
+function writeMutation(workspace: string, mutation: Mutation) {
+  return Effect.gen(function* () {
+    const source = yield* Effect.promise(() => readFile(join(root, machinePath), "utf8"));
+    const matches = anchorMatches(source, mutation);
+    if (matches !== 1) return yield* Effect.die(new Error(`${mutation.id}: anchor matched ${matches} times`));
+    yield* Effect.promise(() => writeFile(join(workspace, machinePath), Str.replace(mutation.search, mutation.replace)(source)));
+  });
 }
 
-async function run(mutation: Mutation | null, depth: string): Promise<Outcome> {
-  const workspace = await mkdtemp(join(tmpdir(), "live-model-calibration-"));
-  try {
-    await mkdir(join(workspace, "test"));
-    await cp(join(root, "src"), join(workspace, "src"), { recursive: true });
-    await cp(join(root, "test/live-machine.test.ts"), join(workspace, "test/live-machine.test.ts"));
-    await cp(join(root, "package.json"), join(workspace, "package.json"));
-    await symlink(join(root, "node_modules"), join(workspace, "node_modules"));
-    if (mutation !== null) await writeMutation(workspace, mutation);
+function run(mutation: Mutation | null, depth: string): Effect.Effect<Outcome> {
+  return Effect.gen(function* () {
+    const workspace = yield* Effect.acquireRelease(
+      Effect.promise(() => mkdtemp(join(tmpdir(), "live-model-calibration-"))),
+      (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+    );
+    yield* Effect.promise(() => mkdir(join(workspace, "test")));
+    yield* Effect.promise(() => cp(join(root, "src"), join(workspace, "src"), { recursive: true }));
+    yield* Effect.promise(() => cp(join(root, "test/live-machine.test.ts"), join(workspace, "test/live-machine.test.ts")));
+    yield* Effect.promise(() => cp(join(root, "package.json"), join(workspace, "package.json")));
+    yield* Effect.promise(() => symlink(join(root, "node_modules"), join(workspace, "node_modules")));
+    if (mutation !== null) yield* writeMutation(workspace, mutation);
     const startedAt = performance.now();
     const child = Bun.spawn(["bun", "test", "test/live-machine.test.ts"], {
       cwd: workspace,
@@ -249,7 +254,10 @@ async function run(mutation: Mutation | null, depth: string): Promise<Outcome> {
       stdout: "pipe",
       stderr: "pipe",
     });
-    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    const [stdout, stderr, code] = yield* Effect.all(
+      [Effect.promise(() => new Response(child.stdout).text()), Effect.promise(() => new Response(child.stderr).text()), Effect.promise(() => child.exited)],
+      { concurrency: "unbounded" },
+    );
     const seconds = Number(((performance.now() - startedAt) / 1000).toFixed(1));
     const output = stdout + stderr;
     const named = pipe(
@@ -262,9 +270,7 @@ async function run(mutation: Mutation | null, depth: string): Promise<Outcome> {
     const tail = pipe(output, Str.trim, Str.split("\n"), Arr.takeRight(25), Arr.join("\n"));
     if (mutation === null) return { id: "baseline", name: "unmutated reducer", expect: "-", red, named, seconds, ok: !red, tail };
     return { id: mutation.id, name: mutation.name, expect: mutation.expect, red, named, seconds, ok: red && named.includes(mutation.expect), tail };
-  } finally {
-    await rm(workspace, { recursive: true, force: true });
-  }
+  }).pipe(Effect.scoped);
 }
 
 const readOptions = Effect.gen(function* () {
@@ -311,7 +317,7 @@ const runQueue = (queue: (Mutation | null)[], depth: string, parallel: number) =
     const worker = Effect.gen(function* () {
       for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
         const mutation = next;
-        const outcome = yield* Effect.promise(() => run(mutation, depth));
+        const outcome = yield* run(mutation, depth);
         outcomes.push(outcome);
         if (!outcome.ok) yield* Console.log(`--- ${outcome.id} output tail\n${outcome.tail}\n---`);
         yield* Console.log(progressLine(outcome));
