@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { isAbsolute, join, normalize } from "node:path";
-import { Array as Arr, Effect, Schema, Semaphore, String as Str } from "effect";
-import { dual } from "effect/Function";
+import { Array as Arr, Effect, Function, Schema, Semaphore, String as Str } from "effect";
 import {
   decodeFreshnessRecords,
   decodeResultIdentity,
@@ -228,4 +227,4 @@ function openFreshnessEffect<W, E, R>(options: OpenFreshnessOptions<W, E, R>, st
 export const openFreshness: {
   (statePath: string): <W, E, R>(options: OpenFreshnessOptions<W, E, R>) => OpenFreshnessEffect<W, E, R>;
   <W, E, R>(options: OpenFreshnessOptions<W, E, R>, statePath: string): OpenFreshnessEffect<W, E, R>;
-} = dual(2, openFreshnessEffect);
+} = Function.dual(2, openFreshnessEffect);
