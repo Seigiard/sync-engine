@@ -174,8 +174,18 @@
         },
         "overrides": [
           {
-            // Follow-up: #35. Moving these modules to services requires layers, changes error contents, and adds a runtime dependency.
-            "include": ["src/**/*.ts"],
+            // These modules keep Node file, path and hash calls (decided in #35): Effect FileSystem has no lstat, so symlinks
+            // would pass as files, and its mtime drops sub-millisecond precision that freshness stamps compare. New src
+            // modules get the rule.
+            "include": [
+              "src/freshness.ts",
+              "src/internal.ts",
+              "src/owned-output.ts",
+              "src/ownership.ts",
+              "src/paths.ts",
+              "src/source-scan.ts",
+              "src/source.ts"
+            ],
             "options": {
               "diagnosticSeverity": {
                 "nodeBuiltinImport": "off"
