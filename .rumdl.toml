@@ -1,0 +1,3 @@
+[global]
+# Prose keeps one paragraph or list item per line, so a line-length limit would flag the house style itself.
+disable = ["MD013"]
