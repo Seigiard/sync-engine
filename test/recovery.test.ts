@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Scope, Exit } from "effect";
 import { acquireOutputTree, openLiveSynchronization, startLiveSynchronization } from "../src/index.ts";
+import { TestFailure } from "./test-failure.ts";
 
-const io = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (cause) => new Error(String(cause)) }).pipe(Effect.uninterruptible);
+const io = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 
 const exists = (path: string) =>
   access(path).then(
@@ -138,7 +140,9 @@ test("a pass failing after the minimum was published is served, and not a failed
             declare: () => Effect.succeed({ minimum: ["minimum"], work: ["remaining"], publish: Effect.void }),
             onMinimum: Effect.void,
             handle: (work: string) =>
-              work === "minimum" ? io(async () => (await Bun.write(join(outputPath, "minimum"), "ready"), [])) : Effect.fail(new Error("Remaining failed")),
+              work === "minimum"
+                ? io(async () => (await Bun.write(join(outputPath, "minimum"), "ready"), []))
+                : Effect.fail(new TestFailure({ message: "Remaining failed" })),
           });
           const status = yield* session.status;
 
@@ -177,7 +181,8 @@ test("the reconcile timer reopens a failed session without any request", async (
             await Bun.write(join(sourcePath, "document"), "Timer publication");
           });
           const repaired = yield* io(() => waitFor(async () => (await readFile(join(outputPath, "reference"), "utf8")) === "Timer publication"));
-          yield* io(() => waitFor(async () => (await Effect.runPromise(session.status)).failure === null));
+          const context = yield* Effect.context<never>();
+          yield* io(() => waitFor(async () => (await Effect.runPromiseWith(context)(session.status)).failure === null));
           const status = yield* session.status;
 
           return { repaired, failure: status.failure };
@@ -309,7 +314,7 @@ test("a request made during a first pass that then fails is consumed by the imme
                 ? io(async () => {
                     entered.open();
                     await release.promise;
-                    throw new Error("Cannot prepare document");
+                    throw new TestFailure({ message: "Cannot prepare document" });
                   })
                 : copyDocument(sourcePath, outputPath)(path),
           });

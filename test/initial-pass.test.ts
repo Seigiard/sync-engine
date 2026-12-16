@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Exit } from "effect";
 import { openSynchronization, runInitialPass } from "../src/index.ts";
+import { TestFailure } from "./test-failure.ts";
 
-const io = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (cause) => new Error(String(cause)) }).pipe(Effect.uninterruptible);
+const io = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 type BoundCleanup = (outputs: readonly string[]) => Effect.Effect<boolean, Error>;
 
 test("regular source paths produce downstream work before final publication", async () => {
@@ -110,7 +112,7 @@ test("a failed handler retains prior publication and releases ownership for repl
         sourcePath,
         outputPath,
         declare,
-        handle: () => Effect.fail(new Error("Cannot prepare")),
+        handle: () => Effect.fail(new TestFailure({ message: "Cannot prepare" })),
       }).pipe(
         Effect.as("unexpected success"),
         Effect.catch((error) => Effect.succeed(error.message)),
@@ -280,7 +282,7 @@ test("captured cleanup rejects after successful and failed opening scopes withou
                   afterFailedScope = cleanup;
                   return [];
                 })
-              : Effect.fail(new Error("Opening failed after capture")),
+              : Effect.fail(new TestFailure({ message: "Opening failed after capture" })),
         }),
       ),
     );

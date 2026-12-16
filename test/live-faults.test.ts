@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Cause, Effect, Exit, Fiber, Scope } from "effect";
 import { startLiveSynchronizationWithHooks, type LiveHandle } from "../src/live.ts";
+import { TestFailure } from "./test-failure.ts";
 
 /*
  * Interpreter fault injection. Each cell makes one activity (the opening, a follow-up pass, or the close of a
@@ -17,7 +18,8 @@ type Activity = "opening" | "pass" | "close";
 type ExitKind = "ok" | "typed failure" | "defect" | "interruption" | "failing finalizer" | "failing trailing traversal";
 type Fault = "handler fails" | "handler dies" | "handler interrupts" | "publish fails" | "finalizer dies" | "trailing scan fails" | "close is held";
 
-const io = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (cause) => new Error(String(cause)) }).pipe(Effect.uninterruptible);
+const io = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 
 const closeOf = (scope: Scope.Closeable) =>
   Effect.race(
@@ -109,7 +111,7 @@ async function runFaultCell(activity: Activity, kind: ExitKind) {
         return {
           work: ["note.txt"],
           publish: Effect.gen(function* () {
-            if (fire("publish fails", !initial)) return yield* Effect.fail(new Error("publication failed"));
+            if (fire("publish fails", !initial)) return yield* new TestFailure({ message: "publication failed" });
             if (!initial) published.push(request.changedPaths);
             if (fire("trailing scan fails", !initial)) yield* io(park);
           }),
@@ -119,7 +121,7 @@ async function runFaultCell(activity: Activity, kind: ExitKind) {
       Effect.suspend(() => {
         // The opening under test is the first one; the pass under test is the first follow-up.
         const inScope = activity === "opening" ? initialDeclarations === 1 && followUpDeclarations === 0 : followUpDeclarations === 1;
-        if (fire("handler fails", inScope)) return Effect.fail(new Error("handler failed"));
+        if (fire("handler fails", inScope)) return Effect.fail(new TestFailure({ message: "handler failed" }));
         if (fire("handler dies", inScope)) return Effect.die("handler defect");
         if (fire("handler interrupts", inScope)) return Effect.interrupt;
         return io(async () => {

@@ -17,7 +17,7 @@ export function scanSource(sourcePath: string, includeSource?: (relativePath: st
 
   return Effect.gen(function* () {
     const root = yield* read(sourcePath, () => lstat(sourcePath));
-    if (!root.isDirectory()) return yield* Effect.fail(new ScanFailed({ path: sourcePath, cause: "Source root must be a directory" }));
+    if (!root.isDirectory()) return yield* new ScanFailed({ path: sourcePath, cause: "Source root must be a directory" });
     const entries: SourceEntry[] = [];
     const folders = [""];
 

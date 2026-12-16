@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect } from "effect";
 import { openSynchronization } from "../src/index.ts";
+import { TestFailure } from "./test-failure.ts";
 
-const io = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (cause) => new Error(String(cause)) }).pipe(Effect.uninterruptible);
+const io = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 
 function gate() {
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -93,7 +95,7 @@ test("a minimum that cannot be prepared fails before readiness and before remain
           }),
           handle: (work: string) =>
             work === "minimum"
-              ? Effect.fail(new Error("Cannot prepare minimum"))
+              ? Effect.fail(new TestFailure({ message: "Cannot prepare minimum" }))
               : io(async () => {
                   await Bun.write(join(outputPath, "remaining"), "started");
                   return [];

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Exit } from "effect";
 import { engineStatePath, observeSourcePath, openSynchronization, readSourceDirectory, removeAssociatedOutputs, type SourceFileSystem } from "../src/index.ts";
+import { TestFailure } from "./test-failure.ts";
 
 type BoundCleanup = (outputs: readonly string[]) => Effect.Effect<boolean, Error>;
 
@@ -255,7 +256,7 @@ test("a supported source directory can project to the old lease filename", async
                 await Bun.write(join(outputPath, path, "result"), "Projected result");
                 return [];
               },
-              catch: (cause) => new Error(String(cause)),
+              catch: (cause) => new TestFailure({ message: String(cause) }),
             }).pipe(Effect.uninterruptible),
         }),
       ),

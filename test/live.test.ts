@@ -12,8 +12,10 @@ import {
   type LiveSynchronization,
 } from "../src/index.ts";
 import { startLiveSynchronizationWithHooks } from "../src/live.ts";
+import { TestFailure } from "./test-failure.ts";
 
-const io = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (cause) => new Error(String(cause)) }).pipe(Effect.uninterruptible);
+const io = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 
 function gate() {
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -149,7 +151,7 @@ test("a failed later publication does not record freshness for unpublished outpu
       Effect.succeed({
         work: ["note.txt"],
         publish: failPublish
-          ? Effect.fail(new Error("publish failed"))
+          ? Effect.fail(new TestFailure({ message: "publish failed" }))
           : io(async () => {
               await Bun.write(join(outputPath, "published.txt"), "published");
             }),
@@ -205,14 +207,14 @@ test("a recovered live pass retains output after its failed handler and publicat
     declare: () =>
       Effect.succeed({
         work: ["note"],
-        publish: failPublish ? Effect.fail(new Error("publish failed")) : Effect.void,
+        publish: failPublish ? Effect.fail(new TestFailure({ message: "publish failed" })) : Effect.void,
       }),
     handle: () =>
       io(() => readFile(join(sourcePath, "note.txt"), "utf8")).pipe(
         Effect.flatMap((text) => {
           handled.push(text);
           return failHandler
-            ? Effect.fail(new Error("handler failed"))
+            ? Effect.fail(new TestFailure({ message: "handler failed" }))
             : io(async () => {
                 await Bun.write(join(outputPath, "published.txt"), `Published: ${text}`);
                 return [] as string[];
@@ -402,7 +404,7 @@ test("typed required failures still publish prior results and remain visible in 
               io(() => readFile(join(sourcePath, path), "utf8")).pipe(
                 Effect.flatMap((bytes) =>
                   bytes === "Broken source"
-                    ? Effect.fail(new Error("Cannot prepare document"))
+                    ? Effect.fail(new TestFailure({ message: "Cannot prepare document" }))
                     : io(async () => {
                         await Bun.write(join(outputPath, path), `Prepared: ${bytes}`);
                         return [];
@@ -463,7 +465,7 @@ test("failed pass hints merge into an already queued follow-up", async () => {
                 ? io(async () => {
                     entered.open();
                     await release.promise;
-                    throw new Error(`declare failed for ${request.changedPaths.join(",")}`);
+                    throw new TestFailure({ message: `declare failed for ${request.changedPaths.join(",")}` });
                   })
                 : Effect.succeed({ work: request.changedPaths.includes("note.txt") ? ["note.txt"] : [], publish: Effect.void }),
             handle: (path: string) =>
@@ -518,7 +520,7 @@ test("failed forced pass preserves force for an already queued follow-up", async
                 ? io(async () => {
                     entered.open();
                     await release.promise;
-                    throw new Error(`declare failed force=${request.force}`);
+                    throw new TestFailure({ message: `declare failed force=${request.force}` });
                   })
                 : Effect.succeed({ work: request.force ? ["note.txt"] : [], publish: Effect.void }),
             handle: (path: string) =>
@@ -607,7 +609,7 @@ test("later live pass defects from scan declare publish and handle end the attem
               sourcePath,
               outputPath,
               includeSource: (path) => {
-                if (fail && defect === "scan") throw new Error(`scan defect ${path}`);
+                if (fail && defect === "scan") throw new TestFailure({ message: `scan defect ${path}` });
                 return true;
               },
               declare: () =>
@@ -666,7 +668,7 @@ test("notify during the first pass prevents the initial stale read from being re
       request.kind === "watcher"
         ? io(async () => {
             watcherEntered.open();
-            throw new Error("stop before watcher submit");
+            throw new TestFailure({ message: "stop before watcher submit" });
           })
         : Effect.succeed({ work: ["note.txt"], publish: Effect.void }),
     handle: (path: string) =>
@@ -694,7 +696,7 @@ test("notify during the first pass prevents the initial stale read from being re
     releaseInitial.open();
     await Effect.runPromise(session.ready);
     await watcherEntered.promise;
-    await Effect.runPromise(Effect.exit(session.awaitCompletion));
+    await Effect.runPromiseExit(session.awaitCompletion);
     await Effect.runPromise(Scope.close(scope, Exit.void));
     await Effect.runPromise(runInitialPass(initialOptions));
     // #then a fresh session replays the replacement instead of trusting the opening stale read
@@ -736,7 +738,7 @@ test("a queued request retries immediately after a recoverable opening failure",
                   entered.open();
                   await release.promise;
                   failFirst = false;
-                  throw new Error("opening failed");
+                  throw new TestFailure({ message: "opening failed" });
                 }
                 await Bun.write(join(outputPath, "reference"), await readFile(join(sourcePath, path), "utf8"));
                 return [] as string[];
@@ -788,7 +790,7 @@ test("a queued retry after repeated recoverable opening failures settles instead
                   entered.open();
                   await release.promise;
                 }
-                throw new Error("still failing");
+                throw new TestFailure({ message: "still failing" });
               }),
           });
           yield* io(() => entered.promise);
@@ -884,12 +886,12 @@ test("a request admitted during a failed retry attempt starts another attempt", 
                 if (attempts === 1) {
                   firstEntered.open();
                   await releaseFirst.promise;
-                  throw new Error("opening failed");
+                  throw new TestFailure({ message: "opening failed" });
                 }
                 if (attempts === 2) {
                   retryEntered.open();
                   await releaseRetry.promise;
-                  throw new Error("retry failed");
+                  throw new TestFailure({ message: "retry failed" });
                 }
                 await Bun.write(join(outputPath, "reference"), await readFile(join(sourcePath, path), "utf8"));
                 return [] as string[];
@@ -952,14 +954,14 @@ test("reconcile ticks during a failing retry attempt do not keep completion outs
                 if (attempts === 1) {
                   firstEntered.open();
                   await releaseFirst.promise;
-                  throw new Error("opening failed");
+                  throw new TestFailure({ message: "opening failed" });
                 }
                 if (attempts === 2) {
                   retryEntered.open();
                   await releaseRetry.promise;
-                  throw new Error("retry failed");
+                  throw new TestFailure({ message: "retry failed" });
                 }
-                throw new Error("unexpected extra attempt");
+                throw new TestFailure({ message: "unexpected extra attempt" });
               }),
           });
           yield* io(() => firstEntered.promise);
@@ -1057,8 +1059,8 @@ async function runPayloadScenario(scenario: PayloadScenario) {
                   entered.open();
                   await release.promise;
                 }
-                if (scenario === "running-recoverable-defect" && attempt === 2) throw new Error("recoverable running defect");
-                if (shouldFail(attempt)) throw new Error("recoverable opening failure");
+                if (scenario === "running-recoverable-defect" && attempt === 2) throw new TestFailure({ message: "recoverable running defect" });
+                if (shouldFail(attempt)) throw new TestFailure({ message: "recoverable opening failure" });
                 await Bun.write(join(outputPath, path), await readFile(join(sourcePath, path), "utf8"));
                 return [] as string[];
               });
@@ -1171,12 +1173,12 @@ test.each(["force", "hint"])("a request admitted during a retry attempt preserve
                 if (attempts === 1) {
                   firstEntered.open();
                   await releaseFirst.promise;
-                  throw new Error("opening failed");
+                  throw new TestFailure({ message: "opening failed" });
                 }
                 if (attempts === 2) {
                   retryEntered.open();
                   await releaseRetry.promise;
-                  throw new Error("retry failed");
+                  throw new TestFailure({ message: "retry failed" });
                 }
                 await Bun.write(join(outputPath, path), await readFile(join(sourcePath, path), "utf8"));
                 return [] as string[];
@@ -1229,7 +1231,7 @@ test.each(["force", "hint"])("a reopen trigger preserves %s across a failed reop
               }),
             handle: (path: string) =>
               fail
-                ? Effect.fail(new Error("reopen failed"))
+                ? Effect.fail(new TestFailure({ message: "reopen failed" }))
                 : io(async () => {
                     await Bun.write(join(outputPath, path), await readFile(join(sourcePath, path), "utf8"));
                     return [] as string[];
@@ -1284,16 +1286,16 @@ test.each(["force", "hint"])("a reopen trigger preserves %s through a failed ret
             handle: (path: string) =>
               io(async () => {
                 attempts += 1;
-                if (attempts === 1) throw new Error("precondition failure");
+                if (attempts === 1) throw new TestFailure({ message: "precondition failure" });
                 if (attempts === 2) {
                   triggerEntered.open();
                   await releaseTrigger.promise;
-                  throw new Error("trigger failed");
+                  throw new TestFailure({ message: "trigger failed" });
                 }
                 if (attempts === 3) {
                   retryEntered.open();
                   await releaseRetry.promise;
-                  throw new Error("retry failed");
+                  throw new TestFailure({ message: "retry failed" });
                 }
                 await Bun.write(join(outputPath, path), await readFile(join(sourcePath, path), "utf8"));
                 return [] as string[];
@@ -1346,7 +1348,7 @@ test("status exposes the reopen trigger while the attempt is running", async () 
         declare: () => Effect.succeed({ work: ["document"], publish: Effect.void }),
         handle: (path: string) =>
           fail
-            ? Effect.fail(new Error("opening failed"))
+            ? Effect.fail(new TestFailure({ message: "opening failed" }))
             : io(async () => {
                 entered.open();
                 await release.promise;
@@ -1355,7 +1357,7 @@ test("status exposes the reopen trigger while the attempt is running", async () 
               }),
       }).pipe(Scope.provide(scope)),
     )) as LiveHandle<string, Error>;
-    await Effect.runPromise(Effect.exit(session.awaitCompletion));
+    await Effect.runPromiseExit(session.awaitCompletion);
     fail = false;
     await Effect.runPromise(session.requestPass({ force: true }));
     await entered.promise;
@@ -1391,7 +1393,7 @@ test("a completion waiter request after recoverable open failure starts the reop
             declare: () => Effect.succeed({ work: ["document"], publish: Effect.void }),
             handle: (path: string) =>
               failing
-                ? Effect.fail(new Error("opening failed"))
+                ? Effect.fail(new TestFailure({ message: "opening failed" }))
                 : io(async () => {
                     await Bun.write(join(outputPath, "reference"), await readFile(join(sourcePath, path), "utf8"));
                     return [] as string[];
@@ -1497,14 +1499,14 @@ test("ready waiters cannot orphan an outstanding retry completion", async () => 
               failFirst = false;
               entered.open();
               await release.promise;
-              throw new Error("opening failed");
+              throw new TestFailure({ message: "opening failed" });
             }
             await Bun.write(join(outputPath, "reference"), await readFile(join(sourcePath, path), "utf8"));
             return [] as string[];
           }),
       }).pipe(Scope.provide(scope)),
     )) as LiveHandle<string, Error>;
-    const completion = Effect.runPromise(Effect.exit(session.awaitCompletion));
+    const completion = Effect.runPromiseExit(session.awaitCompletion);
     const readyThenRequest = Effect.runPromise(session.ready.pipe(Effect.andThen(session.requestPass())));
     await entered.promise;
     await Effect.runPromise(session.requestPass());
@@ -1683,7 +1685,7 @@ test("admitting a retry keeps the last failure visible until success", async () 
                     await Bun.write(join(outputPath, "reference"), await readFile(join(sourcePath, path), "utf8"));
                     return [] as string[];
                   })
-                : Effect.fail(new Error("opening failed")),
+                : Effect.fail(new TestFailure({ message: "opening failed" })),
           });
           yield* Effect.exit(session.awaitCompletion);
           releaseRetry = true;
@@ -1723,7 +1725,7 @@ test("fatal stop clears terminal follow-up state", async () => {
               io(async () => {
                 entered.open();
                 await release.promise;
-                throw new Error("fatal open");
+                throw new TestFailure({ message: "fatal open" });
               }),
           });
           yield* io(() => entered.promise);
@@ -1763,7 +1765,7 @@ test("notify during the after-initial opening window invalidates the opening com
       failWatcher && request.kind === "watcher"
         ? io(async () => {
             watcherEntered.open();
-            throw new Error("stop before watcher submit");
+            throw new TestFailure({ message: "stop before watcher submit" });
           })
         : Effect.succeed({ work: ["note.txt"], publish: Effect.void }),
     handle: (path: string) =>
@@ -1788,7 +1790,7 @@ test("notify during the after-initial opening window invalidates the opening com
     )) as LiveHandle<string, Error>;
     await Effect.runPromise(session.ready);
     await watcherEntered.promise;
-    await Effect.runPromise(Effect.exit(session.awaitCompletion));
+    await Effect.runPromiseExit(session.awaitCompletion);
     await Effect.runPromise(Scope.close(scope, Exit.void));
     await Effect.runPromise(runInitialPass(initialOptions));
     // #then a fresh session replays the replacement instead of trusting the opening commit
@@ -1819,7 +1821,9 @@ test("a delayed watcher invalidation retargets a replacement opening before rest
     reconcileIntervalMs: 0,
     freshness: { describe: () => ({ sourcePaths: ["note.txt"], resultKind: "note", processingVersion: "v1", outputPaths: ["note.txt"] }) },
     declare: (_entries: unknown, request: { readonly kind: string }) =>
-      request.kind === "resync" ? Effect.fail(new Error("stop before resync submit")) : Effect.succeed({ work: ["note.txt"], publish: Effect.void }),
+      request.kind === "resync"
+        ? Effect.fail(new TestFailure({ message: "stop before resync submit" }))
+        : Effect.succeed({ work: ["note.txt"], publish: Effect.void }),
     handle: (path: string) =>
       io(async () => {
         await Bun.write(join(outputPath, path), await readFile(join(sourcePath, path), "utf8"));
@@ -1842,7 +1846,7 @@ test("a delayed watcher invalidation retargets a replacement opening before rest
             if (openings === 1) {
               firstOpening.open();
               await releaseFirstOpening.promise;
-              throw new Error("fail attempt A");
+              throw new TestFailure({ message: "fail attempt A" });
             }
             secondOpening.open();
             await releaseSecondOpening.promise;
@@ -1867,7 +1871,7 @@ test("a delayed watcher invalidation retargets a replacement opening before rest
     releaseAdmission.open();
     const watcherAdmission = await watcher;
     releaseSecondOpening.open();
-    const completion = await Effect.runPromise(Effect.exit(session.awaitCompletion));
+    const completion = await Effect.runPromiseExit(session.awaitCompletion);
     await Effect.runPromise(Scope.close(scope, Exit.void));
     await Effect.runPromise(runInitialPass(initialOptions));
     // #when attempt B commits after the delayed watcher request retargets its freshness and its follow-up stops before submit
@@ -1899,7 +1903,7 @@ test("notify during active work prevents the active stale read from being retain
       request.kind === "watcher"
         ? io(async () => {
             watcherEntered.open();
-            throw new Error("stop before watcher submit");
+            throw new TestFailure({ message: "stop before watcher submit" });
           })
         : Effect.succeed({ work: ["note.txt"], publish: Effect.void }),
     handle: (path: string) =>
@@ -1934,7 +1938,7 @@ test("notify during active work prevents the active stale read from being retain
     await Effect.runPromise(session.notify(["note.txt"]));
     releaseActive.open();
     await watcherEntered.promise;
-    await Effect.runPromise(Effect.exit(session.awaitCompletion));
+    await Effect.runPromiseExit(session.awaitCompletion);
     await Effect.runPromise(Scope.close(scope, Exit.void));
     await Effect.runPromise(runInitialPass(initialOptions));
     // #then a fresh session replays the replacement instead of trusting the active read's stale record
@@ -2153,7 +2157,7 @@ test("watcher hints survive a failed pass that stops before freshness invalidati
             freshness: { describe: () => ({ sourcePaths: ["note.txt"], resultKind: "note", processingVersion: "v1", outputPaths: ["note.txt"] }) },
             declare: (_entries, request) =>
               failDeclare
-                ? Effect.fail(new Error(`declare failed for ${request.changedPaths.join(",")}`))
+                ? Effect.fail(new TestFailure({ message: `declare failed for ${request.changedPaths.join(",")}` }))
                 : Effect.succeed({ work: request.changedPaths.includes("note.txt") ? ["note.txt"] : [], publish: Effect.void }),
             handle: (path: string) =>
               io(async () => {
@@ -2252,7 +2256,7 @@ async function runClosingWindowScenario(window: ClosingWindow, retry: "succeeds"
     await Effect.runPromise(session.ready);
     dieOnTrigger = true;
     await Effect.runPromise(session.requestPass());
-    const completion = await Effect.runPromise(Effect.exit(session.awaitCompletion));
+    const completion = await Effect.runPromiseExit(session.awaitCompletion);
     const status = await Effect.runPromise(session.status);
     const published = await readFile(join(outputPath, "note.txt"), "utf8");
     await Effect.runPromise(Scope.close(scope, Exit.void));
@@ -2326,7 +2330,7 @@ test("a fatal first pass fails ready only after the output lease is released", a
               sourcePath,
               outputPath,
               declare: () => Effect.succeed({ work: ["document"], publish: Effect.void }),
-              handle: () => Effect.fail(new Error("first pass failed")),
+              handle: () => Effect.fail(new TestFailure({ message: "first pass failed" })),
             },
             {
               beforeAttemptClose: () =>
@@ -2601,7 +2605,7 @@ test("a failed traversal after the initial pass fails the opening although it pu
       ).pipe(Scope.provide(scope)),
     )) as LiveHandle<string, Error>;
     // #when the opening's trailing traversal fails
-    const ready = await Effect.runPromise(Effect.exit(session.ready));
+    const ready = await Effect.runPromiseExit(session.ready);
     const state = (await Effect.runPromise(session.status)).state;
     const published = await readFile(join(outputPath, "document"), "utf8");
     await Effect.runPromise(Scope.close(scope, Exit.void));
