@@ -1,8 +1,13 @@
 glob_matcher: doublestar
 
+# Tools outside npm come from mise.toml (`mise install`). CI runs everything with `mise run check`.
 pre-commit:
   piped: true
   jobs:
+    - name: secrets
+      run: mise x -- betterleaks git --pre-commit --staged --no-banner --redact .
+    - name: spelling
+      run: mise x -- typos --force-exclude {staged_files}
     - name: lint
       glob: '**/*.{ts,tsx,js,jsx,mjs,cjs}'
       run: bunx --no-install oxlint --fix --deny-warnings {staged_files}
@@ -10,3 +15,19 @@ pre-commit:
     - name: typecheck
       glob: '**/*.{ts,tsx}'
       run: bun run typecheck
+
+pre-push:
+  parallel: true
+  jobs:
+    - name: fallow
+      run: bun run fallow
+    - name: pure-modules
+      run: bun run check:pure-modules
+    - name: workflows
+      run: mise x -- jactionlint
+    - name: markdown
+      run: mise x -- rumdl check .
+    - name: dockerfile
+      run: mise x -- hadolint Dockerfile
+    - name: agent-files
+      run: mise x -- agnix --strict .
