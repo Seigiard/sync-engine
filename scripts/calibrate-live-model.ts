@@ -6,10 +6,8 @@
  * Usage: bun scripts/calibrate-live-model.ts [--depth 10] [--only M1,M7] [--parallel 3] [--no-baseline] [--dry-run]
  * `--dry-run` only checks that every selected mutation anchor matches the reducer exactly once.
  */
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { Array as Arr, Config, ConfigProvider, Console, Effect, Option, String as Str, pipe } from "effect";
+import { BunFileSystem, BunPath } from "@effect/platform-bun";
+import { Array as Arr, Config, ConfigProvider, Console, Effect, FileSystem, Layer, Option, Path, PlatformError, String as Str, pipe } from "effect";
 
 interface Mutation {
   readonly id: string;
@@ -211,9 +209,9 @@ const argument = (name: string) => {
 const fail = (message: string) => Console.error(message).pipe(Effect.andThen(Effect.sync(() => process.exit(2))));
 const requirePositiveInteger = (flag: string, text: string): Effect.Effect<void> =>
   /^[1-9]\d*$/.test(text) ? Effect.void : fail(`${flag} must be a positive integer, got ${text}`);
-const root = resolve(import.meta.dir, "..");
 const machinePath = "src/live-machine.ts";
 const anchorMatches = (source: string, mutation: Mutation) => Str.split(source, mutation.search).length - 1;
+const fsIO = <A>(effect: Effect.Effect<A, PlatformError.PlatformError>) => effect.pipe(Effect.orDie);
 
 interface Outcome {
   readonly id: string;
@@ -228,24 +226,27 @@ interface Outcome {
 
 function writeMutation(workspace: string, mutation: Mutation) {
   return Effect.gen(function* () {
-    const source = yield* Effect.promise(() => readFile(join(root, machinePath), "utf8"));
+    const [fs, path] = yield* Effect.all([FileSystem.FileSystem, Path.Path], { concurrency: 1 });
+    const root = path.resolve(import.meta.dir, "..");
+    const source = yield* fsIO(fs.readFileString(path.join(root, machinePath)));
     const matches = anchorMatches(source, mutation);
     if (matches !== 1) return yield* Effect.die(new Error(`${mutation.id}: anchor matched ${matches} times`));
-    yield* Effect.promise(() => writeFile(join(workspace, machinePath), Str.replace(mutation.search, mutation.replace)(source)));
+    yield* fsIO(fs.writeFileString(path.join(workspace, machinePath), Str.replace(mutation.search, mutation.replace)(source)));
   });
 }
 
-function run(mutation: Mutation | null, depth: string): Effect.Effect<Outcome> {
+function run(mutation: Mutation | null, depth: string): Effect.Effect<Outcome, never, FileSystem.FileSystem | Path.Path> {
   return Effect.gen(function* () {
-    const workspace = yield* Effect.acquireRelease(
-      Effect.promise(() => mkdtemp(join(tmpdir(), "live-model-calibration-"))),
-      (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+    const [fs, path] = yield* Effect.all([FileSystem.FileSystem, Path.Path], { concurrency: 1 });
+    const root = path.resolve(import.meta.dir, "..");
+    const workspace = yield* Effect.acquireRelease(fsIO(fs.makeTempDirectory({ prefix: "live-model-calibration-" })), (directory) =>
+      fsIO(fs.remove(directory, { recursive: true, force: true })),
     );
-    yield* Effect.promise(() => mkdir(join(workspace, "test")));
-    yield* Effect.promise(() => cp(join(root, "src"), join(workspace, "src"), { recursive: true }));
-    yield* Effect.promise(() => cp(join(root, "test/live-machine.test.ts"), join(workspace, "test/live-machine.test.ts")));
-    yield* Effect.promise(() => cp(join(root, "package.json"), join(workspace, "package.json")));
-    yield* Effect.promise(() => symlink(join(root, "node_modules"), join(workspace, "node_modules")));
+    yield* fsIO(fs.makeDirectory(path.join(workspace, "test")));
+    yield* fsIO(fs.copy(path.join(root, "src"), path.join(workspace, "src")));
+    yield* fsIO(fs.copy(path.join(root, "test/live-machine.test.ts"), path.join(workspace, "test/live-machine.test.ts")));
+    yield* fsIO(fs.copy(path.join(root, "package.json"), path.join(workspace, "package.json")));
+    yield* fsIO(fs.symlink(path.join(root, "node_modules"), path.join(workspace, "node_modules")));
     if (mutation !== null) yield* writeMutation(workspace, mutation);
     const startedAt = performance.now();
     const child = Bun.spawn(["bun", "test", "test/live-machine.test.ts"], {
@@ -291,7 +292,9 @@ const readOptions = Effect.gen(function* () {
 
 const checkAnchors = (selected: readonly Mutation[]) =>
   Effect.gen(function* () {
-    const source = yield* Effect.promise(() => readFile(join(root, machinePath), "utf8"));
+    const [fs, path] = yield* Effect.all([FileSystem.FileSystem, Path.Path], { concurrency: 1 });
+    const root = path.resolve(import.meta.dir, "..");
+    const source = yield* fsIO(fs.readFileString(path.join(root, machinePath)));
     const broken = pipe(
       selected,
       Arr.filter((mutation) => anchorMatches(source, mutation) !== 1),
@@ -352,4 +355,9 @@ const program = Effect.gen(function* () {
 });
 
 // An empty LIVE_MODEL_DEPTH stays a value rather than a missing one, so the --depth check rejects it.
-await Effect.runPromise(program.pipe(Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ preserveEmptyStrings: true }))));
+await Effect.runPromise(
+  program.pipe(
+    Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ preserveEmptyStrings: true })),
+    Effect.provide(Layer.merge(BunFileSystem.layer, BunPath.layer)),
+  ),
+);

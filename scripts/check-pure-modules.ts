@@ -1,8 +1,6 @@
-import { readFile } from "node:fs/promises";
-import { dirname, relative, resolve } from "node:path";
-import { Array as Arr, Console, Effect, Number as Num, Option, String as Str, pipe } from "effect";
+import { BunFileSystem, BunPath } from "@effect/platform-bun";
+import { Array as Arr, Console, Effect, FileSystem, Layer, Number as Num, Option, Path, String as Str, pipe } from "effect";
 
-const root = resolve(import.meta.dir, "..");
 const pureModules = ["src/live-machine.ts", "src/source-snapshot.ts", "src/freshness-codec.ts"] as const;
 // Effect modules of pure functions over plain data. The root "effect" entry and runtime modules (Effect, Layer, Stream) stay out.
 const pureEffectModules = [
@@ -21,17 +19,17 @@ const pureEffectModules = [
 ] as const;
 const transpiler = new Bun.Transpiler({ loader: "ts" });
 
-const modulePath = (path: string) => Str.replaceAll("\\", "/")(relative(root, path));
+const modulePath = (root: string, path: Path.Path, filePath: string) => Str.replaceAll("\\", "/")(path.relative(root, filePath));
 
 const isRelative = (specifier: string) => Str.startsWith(".")(specifier);
 
-const checkSpecifier = (module: string, line: number, specifier: string, source: string) => {
+const checkSpecifier = (root: string, path: Path.Path, module: string, line: number, specifier: string, source: string) => {
   if (pureEffectModules.includes(specifier as (typeof pureEffectModules)[number])) return null;
   if (!isRelative(specifier)) {
     return `${module}:${line}: pure module imports runtime dependency "${specifier}"${source}`;
   }
 
-  const target = modulePath(resolve(root, dirname(module), specifier));
+  const target = modulePath(root, path, path.resolve(root, path.dirname(module), specifier));
   if (!pureModules.includes(target as (typeof pureModules)[number])) {
     return `${module}:${line}: pure module depends on non-pure module "${specifier}"${source}`;
   }
@@ -65,22 +63,25 @@ const locationOf = (source: string, specifier: string, from: number) => {
   };
 };
 
-const violationsIn = (module: string, source: string) => {
+const violationsIn = (root: string, path: Path.Path, module: string, source: string) => {
   const violations: string[] = [];
   let searchFrom = 0;
   for (const dependency of transpiler.scanImports(source)) {
     const location = locationOf(source, dependency.path, searchFrom);
     searchFrom = location.index + dependency.path.length;
-    const violation = checkSpecifier(module, location.line, dependency.path, ` (${location.text})`);
+    const violation = checkSpecifier(root, path, module, location.line, dependency.path, ` (${location.text})`);
     if (violation !== null) violations.push(violation);
   }
   return violations;
 };
 
 const program = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = path.resolve(import.meta.dir, "..");
   const violations = yield* Effect.forEach(
     pureModules,
-    (module) => Effect.promise(() => readFile(resolve(root, module), "utf8")).pipe(Effect.map((source) => violationsIn(module, source))),
+    (module) => fs.readFileString(path.resolve(root, module)).pipe(Effect.map((source) => violationsIn(root, path, module, source))),
     { concurrency: 1 },
   ).pipe(Effect.map(Arr.flatten));
 
@@ -93,4 +94,4 @@ const program = Effect.gen(function* () {
   yield* Console.log(`Pure module dependency check passed: ${Arr.join(pureModules, ", ")}`);
 });
 
-await Effect.runPromise(program);
+await Effect.runPromise(program.pipe(Effect.provide(Layer.merge(BunFileSystem.layer, BunPath.layer))));
