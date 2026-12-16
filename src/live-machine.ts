@@ -3,6 +3,8 @@
  * `step` returns the next state and the commands an interpreter must execute, and outcomes come back as events.
  */
 
+import { dual } from "effect/Function";
+
 export interface PassRequest {
   readonly kind: "initial" | "resync" | "watcher" | "reconcile";
   readonly force: boolean;
@@ -394,7 +396,11 @@ function onAttemptClosed<C>(state: Live<C>, event: EventOf<C, "attemptClosed">):
   };
 }
 
-export function step<C>(state: Session<C>, event: Event<C>): Step<C> {
+/** Reduces an event with `step(state, event)` or, data-last, `step(event)(state)`. */
+export const step: {
+  <C>(state: Session<C>, event: Event<C>): Step<C>;
+  <C>(event: Event<C>): (state: Session<C>) => Step<C>;
+} = dual(2, <C>(state: Session<C>, event: Event<C>): Step<C> => {
   if (state.tag === "stopped") return unchanged(state, event.tag === "request" ? "rejected" : null);
   if (event.tag === "stop") return stop(state);
   if (state.tag === "halting") return stepHalting(state, event);
@@ -420,4 +426,4 @@ export function step<C>(state: Session<C>, event: Event<C>): Step<C> {
     case "attemptClosed":
       return onAttemptClosed(state, event);
   }
-}
+});

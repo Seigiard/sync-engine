@@ -1,28 +1,23 @@
 import { test, expect } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { Array as Arr, Cause, Deferred, Effect, Exit, Record, Scope, String as Str } from "effect";
 import { createWorkScheduler, openSynchronization, runInitialPass } from "../src/index.ts";
-import { TestFailure } from "./test-failure.ts";
-
-const io = <A>(run: () => Promise<A>) =>
-  Effect.tryPromise({ try: run, catch: (cause) => TestFailure.make({ message: String(cause) }) }).pipe(Effect.uninterruptible);
+import { runWithTestPlatform, testPlatform } from "./platform.ts";
 
 const temporaryRoot = (prefix: string) =>
-  Effect.acquireRelease(
-    io(() => mkdtemp(join(tmpdir(), prefix))),
-    (root) => Effect.promise(() => rm(root, { recursive: true, force: true })),
-  );
+  Effect.gen(function* () {
+    const { fs } = yield* testPlatform;
+    return yield* Effect.acquireRelease(fs.makeTempDirectory({ prefix }), (root) => fs.remove(root, { recursive: true, force: true }).pipe(Effect.orDie));
+  });
 
 test("pending equivalent publication moves behind the work that invalidated it", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path } = yield* testPlatform;
       // #given a required result which does not exist yet
       const root = yield* temporaryRoot("sync-engine-work-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
+      const sourcePath = path.join(root, "source");
+      const outputPath = path.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
       // #when a publication is requested again after its required preparation
       const options = {
         sourcePath,
@@ -31,29 +26,30 @@ test("pending equivalent publication moves behind the work that invalidated it",
         declare: () => Effect.succeed({ work: ["publish", "prepare", "publish"], publish: Effect.void }),
         handle: (work: string) =>
           Effect.gen(function* () {
-            if (work === "prepare") yield* io(() => Bun.write(join(outputPath, "required"), "Prepared target"));
+            if (work === "prepare") yield* fs.writeFileString(path.join(outputPath, "required"), "Prepared target");
             else {
-              const required = yield* io(() => readFile(join(outputPath, "required"), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, "reference"), required));
+              const required = yield* fs.readFileString(path.join(outputPath, "required"), "utf8");
+              yield* fs.writeFileString(path.join(outputPath, "reference"), required);
             }
             return [];
           }).pipe(Effect.uninterruptible),
       };
       yield* runInitialPass(options);
       // #then the publication reads a completed required result
-      const reference = yield* io(() => readFile(join(outputPath, "reference"), "utf8"));
+      const reference = yield* fs.readFileString(path.join(outputPath, "reference"), "utf8");
       expect(reference).toBe("Prepared target");
     }).pipe(Effect.scoped),
   ));
 
 test("required downstream publication keeps public completion working", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path } = yield* testPlatform;
       // #given real output and a held downstream write
       const root = yield* temporaryRoot("sync-engine-downstream-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
+      const sourcePath = path.join(root, "source");
+      const outputPath = path.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
       // #when the initial session submits preparation with required dependent work
       const observation = yield* Effect.gen(function* () {
         const entered = yield* Deferred.make<void>();
@@ -64,22 +60,22 @@ test("required downstream publication keeps public completion working", () =>
           declare: () => Effect.succeed({ work: [], publish: Effect.void }),
           handle: (work: string) =>
             work === "prepare"
-              ? io(() => Bun.write(join(outputPath, "required"), "Prepared target")).pipe(Effect.as(["publish"]))
+              ? fs.writeFileString(path.join(outputPath, "required"), "Prepared target").pipe(Effect.as(["publish"]))
               : Effect.gen(function* () {
                   yield* Deferred.succeed(entered, undefined);
                   yield* Deferred.await(release);
-                  const required = yield* io(() => readFile(join(outputPath, "required"), "utf8"));
-                  yield* io(() => Bun.write(join(outputPath, "reference"), required));
+                  const required = yield* fs.readFileString(path.join(outputPath, "required"), "utf8");
+                  yield* fs.writeFileString(path.join(outputPath, "reference"), required);
                   return [];
                 }),
         });
         yield* scheduler.submit(["prepare"]);
         yield* Deferred.await(entered);
         const before = (yield* scheduler.status).state;
-        const premature = yield* io(() => Bun.file(join(outputPath, "reference")).exists());
+        const premature = yield* fs.exists(path.join(outputPath, "reference"));
         yield* Deferred.succeed(release, undefined);
         yield* scheduler.awaitCompletion;
-        return { before, premature, after: (yield* scheduler.status).state, reference: yield* io(() => readFile(join(outputPath, "reference"), "utf8")) };
+        return { before, premature, after: (yield* scheduler.status).state, reference: yield* fs.readFileString(path.join(outputPath, "reference"), "utf8") };
       }).pipe(Effect.scoped);
       // #then completion includes the downstream artifact
       expect(observation).toEqual({ before: "working", premature: false, after: "complete", reference: "Prepared target" });
@@ -87,13 +83,14 @@ test("required downstream publication keeps public completion working", () =>
   ));
 
 test("independent work can run concurrently without reporting completion early", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path } = yield* testPlatform;
       // #given two independent jobs guarded by separate barriers
       const root = yield* temporaryRoot("sync-engine-concurrent-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
+      const sourcePath = path.join(root, "source");
+      const outputPath = path.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
       // #when a scheduler with two permits receives both jobs
       const observation = yield* Effect.gen(function* () {
         const firstEntered = yield* Deferred.make<void>();
@@ -110,7 +107,7 @@ test("independent work can run concurrently without reporting completion early",
               if (work === "first") yield* Deferred.succeed(firstEntered, undefined);
               else yield* Deferred.succeed(secondEntered, undefined);
               yield* Deferred.await(work === "first" ? releaseFirst : releaseSecond);
-              yield* io(() => Bun.write(join(outputPath, work), work));
+              yield* fs.writeFileString(path.join(outputPath, work), work);
               return [];
             }),
         });
@@ -125,8 +122,8 @@ test("independent work can run concurrently without reporting completion early",
         return {
           before: before.state,
           afterFirst,
-          first: yield* io(() => readFile(join(outputPath, "first"), "utf8")),
-          second: yield* io(() => readFile(join(outputPath, "second"), "utf8")),
+          first: yield* fs.readFileString(path.join(outputPath, "first"), "utf8"),
+          second: yield* fs.readFileString(path.join(outputPath, "second"), "utf8"),
           after: (yield* scheduler.status).state,
         };
       }).pipe(Effect.scoped);
@@ -136,13 +133,14 @@ test("independent work can run concurrently without reporting completion early",
   ));
 
 test("duplicate unkeyed work can run concurrently without completing after the first copy", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path } = yield* testPlatform;
       // #given two equal unkeyed jobs guarded by separate barriers
       const root = yield* temporaryRoot("sync-engine-duplicate-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
+      const sourcePath = path.join(root, "source");
+      const outputPath = path.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
       // #when both equal jobs run at the same time and only the first is released
       const observation = yield* Effect.gen(function* () {
         const firstEntered = yield* Deferred.make<void>();
@@ -161,7 +159,7 @@ test("duplicate unkeyed work can run concurrently without completing after the f
               const index = seen;
               yield* Deferred.succeed(index === 1 ? firstEntered : secondEntered, undefined);
               yield* Deferred.await(index === 1 ? releaseFirst : releaseSecond);
-              yield* io(() => Bun.write(join(outputPath, `${work}-${index}`), `${work}-${index}`));
+              yield* fs.writeFileString(path.join(outputPath, `${work}-${index}`), `${work}-${index}`);
               return [];
             }),
         });
@@ -174,8 +172,8 @@ test("duplicate unkeyed work can run concurrently without completing after the f
         yield* scheduler.awaitCompletion;
         return {
           afterFirst,
-          first: yield* io(() => readFile(join(outputPath, "x-1"), "utf8")),
-          second: yield* io(() => readFile(join(outputPath, "x-2"), "utf8")),
+          first: yield* fs.readFileString(path.join(outputPath, "x-1"), "utf8"),
+          second: yield* fs.readFileString(path.join(outputPath, "x-2"), "utf8"),
           state: (yield* scheduler.status).state,
         };
       }).pipe(Effect.scoped);
@@ -185,13 +183,14 @@ test("duplicate unkeyed work can run concurrently without completing after the f
   ));
 
 test("a defect stops other workers from enqueueing cascades after failure", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path } = yield* testPlatform;
       // #given one worker that will defect and another held worker that would return a cascade
       const root = yield* temporaryRoot("sync-engine-defect-stop-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
+      const sourcePath = path.join(root, "source");
+      const outputPath = path.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
       // #when the defect fails the scheduler while the other worker is still active
       const heldEntered = yield* Deferred.make<void>();
       const releaseHeld = yield* Deferred.make<void>();
@@ -207,10 +206,10 @@ test("a defect stops other workers from enqueueing cascades after failure", () =
               ? Effect.gen(function* () {
                   yield* Deferred.succeed(heldEntered, undefined);
                   yield* Deferred.await(releaseHeld);
-                  yield* io(() => Bun.write(join(outputPath, "held"), "held"));
+                  yield* fs.writeFileString(path.join(outputPath, "held"), "held");
                   return ["cascade"];
                 })
-              : io(() => Bun.write(join(outputPath, "cascade"), "cascade")).pipe(Effect.as([])),
+              : fs.writeFileString(path.join(outputPath, "cascade"), "cascade").pipe(Effect.as([])),
       });
       yield* scheduler.submit(["fatal", "held"]);
       const failedExit = yield* Effect.exit(scheduler.awaitCompletion);
@@ -223,8 +222,8 @@ test("a defect stops other workers from enqueueing cascades after failure", () =
         state: status.state,
         pending: status.pending,
         errors: status.errors.length,
-        held: yield* io(() => Bun.file(join(outputPath, "held")).exists()),
-        cascade: yield* io(() => Bun.file(join(outputPath, "cascade")).exists()),
+        held: yield* fs.exists(path.join(outputPath, "held")),
+        cascade: yield* fs.exists(path.join(outputPath, "cascade")),
       };
       // #then the active worker's returned cascade is discarded after the defect
       expect(observation).toEqual({ failed: "failed", state: "failed", pending: 0, errors: 0, held: true, cascade: false });
@@ -232,7 +231,7 @@ test("a defect stops other workers from enqueueing cascades after failure", () =
   ));
 
 test("submit after a scheduler defect fails instead of succeeding as a no-op", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given a scheduler that has already failed with a handler defect
       const result = yield* Effect.gen(function* () {
@@ -252,7 +251,7 @@ test("submit after a scheduler defect fails instead of succeeding as a no-op", (
   ));
 
 test("submit on a closed standalone scheduler interrupts", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given a scheduler handle whose owning scope has closed
       const scope = yield* Scope.make();
@@ -266,7 +265,7 @@ test("submit on a closed standalone scheduler interrupts", () =>
   ));
 
 test("non-finite concurrency falls back to one worker", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given a scheduler configured from a non-numeric external value
       const result = yield* Effect.gen(function* () {
@@ -302,7 +301,7 @@ test("non-finite concurrency falls back to one worker", () =>
   ));
 
 test("undefined is a valid work item rather than an empty-queue sentinel", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given a payload-free public work scheduler
       const result = yield* Effect.gen(function* () {
@@ -325,7 +324,7 @@ test("undefined is a valid work item rather than an empty-queue sentinel", () =>
   ));
 
 test("status reports an active undefined work item", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given a held payload-free item
       const result = yield* Effect.gen(function* () {
@@ -348,7 +347,7 @@ test("status reports an active undefined work item", () =>
   ));
 
 test("key callback defects fail the scheduler instead of hanging completion", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given an application key callback that throws
       const result = yield* Effect.gen(function* () {
@@ -370,7 +369,7 @@ test("key callback defects fail the scheduler instead of hanging completion", ()
   ));
 
 test("a successful retry clears its failure identity while preserving an independent error", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given two failed identities and a retry with a different pending key
       const result = yield* Effect.gen(function* () {
@@ -417,7 +416,7 @@ test("a successful retry clears its failure identity while preserving an indepen
   ));
 
 test("failureKey callback defects fail the scheduler instead of hanging completion", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given a failure-key callback that throws while clearing a typed failure
       const result = yield* Effect.gen(function* () {
@@ -439,13 +438,14 @@ test("failureKey callback defects fail the scheduler instead of hanging completi
   ));
 
 test("pending work with an active equivalent key waits while different-key work starts", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path } = yield* testPlatform;
       // #given a held active publication, an equivalent follow-up and an independent publication
       const root = yield* temporaryRoot("sync-engine-keyed-concurrent-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
+      const sourcePath = path.join(root, "source");
+      const outputPath = path.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
       // #when the scheduler has more than one permit
       const firstEntered = yield* Deferred.make<void>();
       const sameEntered = yield* Deferred.make<void>();
@@ -471,7 +471,7 @@ test("pending work with an active equivalent key waits while different-key work 
             } else {
               yield* Deferred.succeed(otherEntered, undefined);
             }
-            yield* io(() => Bun.write(join(outputPath, Str.replace(":", "-")(work)), Arr.join(started, ",")));
+            yield* fs.writeFileString(path.join(outputPath, Str.replace(":", "-")(work)), Arr.join(started, ","));
             return [];
           }),
       });
@@ -485,7 +485,7 @@ test("pending work with an active equivalent key waits while different-key work 
       const afterRelease = [...started];
       yield* Deferred.succeed(releaseSame, undefined);
       yield* scheduler.awaitCompletion;
-      const final = yield* io(() => readFile(join(outputPath, "same-second"), "utf8"));
+      const final = yield* fs.readFileString(path.join(outputPath, "same-second"), "utf8");
       const observation = { beforeRelease, afterRelease, final };
 
       // #then the equivalent follow-up starts only after the active same-key work finishes
@@ -498,14 +498,15 @@ test("pending work with an active equivalent key waits while different-key work 
   ));
 
 test("an equivalent refresh requested while active publishes the later source", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path } = yield* testPlatform;
       // #given a real mutable source and a held refresh that already read its earlier bytes
       const root = yield* temporaryRoot("sync-engine-active-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Earlier source"));
+      const sourcePath = path.join(root, "source");
+      const outputPath = path.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(path.join(sourcePath, "document"), "Earlier source");
       // #when another refresh arrives after a later source write
       const entered = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
@@ -517,39 +518,40 @@ test("an equivalent refresh requested while active publishes the later source", 
         declare: () => Effect.succeed({ work: [], publish: Effect.void }),
         handle: (_work: string) =>
           Effect.gen(function* () {
-            const bytes = yield* io(() => readFile(join(sourcePath, "document"), "utf8"));
+            const bytes = yield* fs.readFileString(path.join(sourcePath, "document"), "utf8");
             if (first) {
               first = false;
               yield* Deferred.succeed(entered, undefined);
               yield* Deferred.await(release);
             }
-            yield* io(() => Bun.write(join(outputPath, "published"), bytes));
+            yield* fs.writeFileString(path.join(outputPath, "published"), bytes);
             return [];
           }),
       });
       yield* scheduler.submit(["refresh"]);
       yield* Deferred.await(entered);
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Later source"));
+      yield* fs.writeFileString(path.join(sourcePath, "document"), "Later source");
       yield* scheduler.submit(["refresh", "refresh"]);
       yield* Deferred.succeed(release, undefined);
       yield* scheduler.awaitCompletion;
-      const result = yield* io(() => readFile(join(outputPath, "published"), "utf8"));
+      const result = yield* fs.readFileString(path.join(outputPath, "published"), "utf8");
       // #then a pending follow-up repairs the first refresh's stale publication
       expect(result).toBe("Later source");
     }).pipe(Effect.scoped),
   ));
 
 test("a failed source retains its result while independent work finishes with an observable error", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path } = yield* testPlatform;
       // #given previously published bytes and an unreadable replacement source
       const root = yield* temporaryRoot("sync-engine-errors-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(outputPath, "broken"), "Earlier source"));
-      yield* io(() => Bun.write(join(sourcePath, "healthy"), "Independent source"));
+      const sourcePath = path.join(root, "source");
+      const outputPath = path.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(path.join(outputPath, "broken"), "Earlier source");
+      yield* fs.writeFileString(path.join(sourcePath, "healthy"), "Independent source");
       // #when the public scheduler receives failed work followed by independent work
       const session = yield* openSynchronization({
         sourcePath,
@@ -557,8 +559,8 @@ test("a failed source retains its result while independent work finishes with an
         declare: () => Effect.succeed({ work: [], publish: Effect.void }),
         handle: (work: string) =>
           Effect.gen(function* () {
-            const bytes = yield* io(() => readFile(join(sourcePath, work), "utf8"));
-            yield* io(() => Bun.write(join(outputPath, work), bytes));
+            const bytes = yield* fs.readFileString(path.join(sourcePath, work), "utf8");
+            yield* fs.writeFileString(path.join(outputPath, work), bytes);
             return [];
           }).pipe(Effect.uninterruptible),
       });
@@ -570,8 +572,8 @@ test("a failed source retains its result while independent work finishes with an
         pending: status.pending,
         active: status.active,
         failed: Arr.map(status.errors, (error) => error.work),
-        retained: yield* io(() => readFile(join(outputPath, "broken"), "utf8")),
-        independent: yield* io(() => readFile(join(outputPath, "healthy"), "utf8")),
+        retained: yield* fs.readFileString(path.join(outputPath, "broken"), "utf8"),
+        independent: yield* fs.readFileString(path.join(outputPath, "healthy"), "utf8"),
       };
       // #then drained work remains distinguishable from successful processing
       expect(observation).toEqual({
@@ -586,7 +588,7 @@ test("a failed source retains its result while independent work finishes with an
   ));
 
 test("submitting keyed work evaluates each item's key once", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given a scheduler whose single worker is held, so submitted work stays pending
       const items = Array.from({ length: 2000 }, (_, index) => `item-${index}`);
@@ -614,7 +616,7 @@ test("submitting keyed work evaluates each item's key once", () =>
 test(
   "a keyed cascade enqueued behind a very large pending queue keeps the scheduler working",
   () =>
-    Effect.runPromise(
+    runWithTestPlatform(
       Effect.gen(function* () {
         // #given a queue larger than any engine's call-argument limit (Bun 1.4.2 fails at about 700k, Node at 100k–150k)
         const size = 2_000_000;

@@ -99,8 +99,7 @@
           "missingEffectError": "error",
           "missingEffectServiceDependency": "error",
           "missingLayerContext": "error",
-          // A pipeable overload on every export widens the public API that no consumer asked for. Follow-up: #31
-          "missingPipeableSignature": "off",
+          "missingPipeableSignature": "error",
           "missingReturnYieldStar": "error",
           "missingStarInYieldEffectGen": "error",
           "multipleCatchTag": "error",
@@ -109,8 +108,7 @@
           "newPromise": "error",
           "newSchemaClass": "error",
           "noStaticLayerOnService": "error",
-          // Effect FileSystem, Path and Crypto are services: every consumer would have to provide their layers, a breaking API change. Follow-up: #30
-          "nodeBuiltinImport": "off",
+          "nodeBuiltinImport": "error",
           "nonObjectEffectServiceType": "error",
           "obsoleteMatchImport": "error",
           "obsoleteSchemaImport": "error",
@@ -176,6 +174,15 @@
         },
         "overrides": [
           {
+            // Follow-up: #35. Moving these modules to services requires layers, changes error contents, and adds a runtime dependency.
+            "include": ["src/**/*.ts"],
+            "options": {
+              "diagnosticSeverity": {
+                "nodeBuiltinImport": "off"
+              }
+            }
+          },
+          {
             // The release workflow runs this script with plain node and installs no dependencies, so the job holding the
             // npm publish token runs no dependency code (docs/releases.md). Rules that need an effect import stay off here.
             "include": ["scripts/verify-pack.ts"],
@@ -184,10 +191,30 @@
                 "asyncFunction": "off",
                 "globalConsole": "off",
                 "globalJson": "off",
+                "nodeBuiltinImport": "off",
                 "preferEffectArray": "off",
                 "preferEffectNumber": "off",
                 "preferEffectString": "off",
                 "processEnv": "off"
+              }
+            }
+          },
+          {
+            // These fixtures verify that the pure-module checker rejects Node built-ins.
+            "include": ["test/fixtures/pure-modules/**/*.ts"],
+            "options": {
+              "diagnosticSeverity": {
+                "nodeBuiltinImport": "off",
+                "missingPipeableSignature": "off"
+              }
+            }
+          },
+          {
+            // These exports take optional trailing arguments; a dual form would be ambiguous. Follow-up: #36.
+            "include": ["src/ownership.ts", "src/source.ts", "src/source-scan.ts", "src/owned-output.ts", "src/live.ts"],
+            "options": {
+              "diagnosticSeverity": {
+                "missingPipeableSignature": "off"
               }
             }
           }

@@ -33,6 +33,7 @@
     "effect": "4.0.1"
   },
   "devDependencies": {
+    "@effect/platform-bun": "4.0.1",
     "@effect/tsgo": "0.78.0",
     "@types/bun": "1.4.5",
     "effect": "4.0.1",
@@ -44,5 +45,8 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "overrides": {
+    "@effect/platform-node-shared": "4.0.1"
   }
 }
