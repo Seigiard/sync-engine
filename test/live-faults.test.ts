@@ -1,10 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rename, rm, utimes } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { Array as Arr, Cause, DateTime, Effect, Exit, Fiber, Scope, String as Str } from "effect";
 import { startLiveSynchronizationWithHooks, type LiveHandle } from "../src/live.ts";
 import { TestFailure } from "./test-failure.ts";
+import { runWithTestPlatform, testPlatform } from "./platform.ts";
 
 /*
  * Interpreter fault injection. Each cell makes one activity (the opening, a follow-up pass, or the close of a
@@ -18,14 +16,11 @@ type Activity = "opening" | "pass" | "close";
 type ExitKind = "ok" | "typed failure" | "defect" | "interruption" | "failing finalizer" | "failing trailing traversal";
 type Fault = "handler fails" | "handler dies" | "handler interrupts" | "publish fails" | "finalizer dies" | "trailing scan fails" | "close is held";
 
-const io = <A>(run: () => Promise<A>) =>
-  Effect.tryPromise({ try: run, catch: (cause) => TestFailure.make({ message: String(cause) }) }).pipe(Effect.uninterruptible);
-
 const temporaryRoot = (prefix: string) =>
-  Effect.acquireRelease(
-    io(() => mkdtemp(join(tmpdir(), prefix))),
-    (root) => Effect.promise(() => rm(root, { recursive: true, force: true })),
-  );
+  Effect.gen(function* () {
+    const { fs } = yield* testPlatform;
+    return yield* Effect.acquireRelease(fs.makeTempDirectory({ prefix }), (root) => fs.remove(root, { recursive: true, force: true }).pipe(Effect.orDie));
+  });
 
 const closeOf = (scope: Scope.Closeable) =>
   Effect.exit(Scope.close(scope, Exit.void)).pipe(
@@ -79,14 +74,15 @@ function runFaultCell(activity: Activity, kind: ExitKind) {
   let ownedScope: Scope.Closeable | undefined;
   let scopeClosed = false;
   return Effect.gen(function* () {
+    const { fs, path: paths } = yield* testPlatform;
     const root = yield* temporaryRoot("sync-engine-live-fault-");
-    const sourcePath = join(root, "source");
-    const parkedPath = join(root, "parked");
-    const outputPath = join(root, "output");
+    const sourcePath = paths.join(root, "source");
+    const parkedPath = paths.join(root, "parked");
+    const outputPath = paths.join(root, "output");
     const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
-    yield* io(() => mkdir(sourcePath));
-    yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Original"));
-    yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+    yield* fs.makeDirectory(sourcePath);
+    yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Original");
+    yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
     // Each fault fires once, in the activity under test; recovery then runs without faults.
     const armed = faultsFor(activity, kind);
     const fire = (fault: Fault, inScope: boolean) => inScope && armed.delete(fault);
@@ -100,8 +96,8 @@ function runFaultCell(activity: Activity, kind: ExitKind) {
     cleanup.push(Effect.suspend(() => (ownedScope === undefined || scopeClosed ? Effect.void : Scope.close(ownedScope, Exit.void))));
     let initialDeclarations = 0;
     let followUpDeclarations = 0;
-    const park = () => rename(sourcePath, parkedPath);
-    const unpark = () => rename(parkedPath, sourcePath).catch(() => {});
+    const park = () => fs.rename(sourcePath, parkedPath);
+    const unpark = () => fs.rename(parkedPath, sourcePath).pipe(Effect.ignore);
     const options = {
       sourcePath,
       outputPath,
@@ -125,11 +121,11 @@ function runFaultCell(activity: Activity, kind: ExitKind) {
             publish: Effect.gen(function* () {
               if (fire("publish fails", !initial)) return yield* TestFailure.make({ message: "publication failed" });
               if (!initial) published.push(request.changedPaths);
-              if (fire("trailing scan fails", !initial)) yield* io(park);
+              if (fire("trailing scan fails", !initial)) yield* park();
             }),
           };
         }),
-      handle: (path: string) =>
+      handle: (relativePath: string) =>
         Effect.suspend(() => {
           // The opening under test is the first one; the pass under test is the first follow-up.
           const inScope = activity === "opening" ? initialDeclarations === 1 && followUpDeclarations === 0 : followUpDeclarations === 1;
@@ -137,8 +133,8 @@ function runFaultCell(activity: Activity, kind: ExitKind) {
           if (fire("handler dies", inScope)) return Effect.die("handler defect");
           if (fire("handler interrupts", inScope)) return Effect.interrupt;
           return Effect.gen(function* () {
-            const bytes = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-            yield* io(() => Bun.write(join(outputPath, path), bytes));
+            const bytes = yield* fs.readFileString(paths.join(sourcePath, relativePath), "utf8");
+            yield* fs.writeFileString(paths.join(outputPath, relativePath), bytes);
             return [] as string[];
           }).pipe(Effect.uninterruptible);
         }),
@@ -147,13 +143,13 @@ function runFaultCell(activity: Activity, kind: ExitKind) {
     const scope = ownedScope;
     const session = (yield* startLiveSynchronizationWithHooks(options, {
       afterOpeningPublication: Effect.suspend(() =>
-        fire("trailing scan fails", activity === "opening" && initialDeclarations === 1) ? io(park).pipe(Effect.orDie) : Effect.void,
+        fire("trailing scan fails", activity === "opening" && initialDeclarations === 1) ? park().pipe(Effect.orDie) : Effect.void,
       ),
       beforeAttemptClose: () =>
         Effect.suspend(() =>
           fire("close is held", true)
             ? Effect.sync(() => closeHolding.resolve()).pipe(Effect.andThen(Effect.promise(() => closeHeld.promise)))
-            : io(unpark).pipe(Effect.orDie),
+            : unpark().pipe(Effect.orDie),
         ),
     }).pipe(Scope.provide(scope))) as LiveHandle<string, Error>;
     // #when the activity under test exits as `kind`
@@ -190,7 +186,7 @@ function runFaultCell(activity: Activity, kind: ExitKind) {
     }
     const ready = yield* settle(session.ready);
     const completion = yield* settleWithCause(session.awaitCompletion);
-    yield* io(unpark);
+    yield* unpark();
     const status = yield* session.status;
     yield* session.requestPass();
     const recovered = yield* settle(session.awaitCompletion);
@@ -276,7 +272,7 @@ test.each([
 ] as const)(
   "an interpreter activity reports one outcome whatever its exit: %s × %s",
   (activity, kind, expected) =>
-    Effect.runPromise(
+    runWithTestPlatform(
       Effect.gen(function* () {
         // #given a recoverable session with prior output and one armed fault
         const result = yield* runFaultCell(activity, kind);
