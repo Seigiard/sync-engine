@@ -7,3 +7,5 @@ services:
       - ./scripts:/app/scripts:ro
       - ./tsconfig.json:/app/tsconfig.json:ro
       - ./bunfig.toml:/app/bunfig.toml:ro
+      - ./.fallowrc.json:/app/.fallowrc.json:ro
+      - ./fallow-baseline.json:/app/fallow-baseline.json:ro

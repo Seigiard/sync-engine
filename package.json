@@ -15,10 +15,11 @@
     "url": "https://github.com/Seigiard/sync-engine.git"
   },
   "scripts": {
-    "check": "bun run lint && bun run typecheck && bun test",
+    "check": "bun run lint && bun run typecheck && bun run fallow && bun run check:pure-modules && bun test",
     "check:pure-modules": "bun scripts/check-pure-modules.ts",
     "lint": "oxlint --deny-warnings src test scripts",
     "typecheck": "tsc --noEmit",
+    "fallow": "fallow dead-code && fallow dupes && fallow architecture",
     "test": "bun test",
     "test:pure": "SYNC_ENGINE_PURE=1 bun test test/live-machine.test.ts",
     "verify:pack": "bun scripts/verify-pack.ts",
@@ -28,11 +29,12 @@
     "effect": "4.0.1"
   },
   "devDependencies": {
-    "effect": "4.0.1",
     "@types/bun": "1.3.14",
-    "typescript": "5.9.3",
+    "effect": "4.0.1",
+    "fallow": "3.58.0",
+    "lefthook": "2.2.1",
     "oxlint": "1.87.0",
-    "lefthook": "2.2.1"
+    "typescript": "5.9.3"
   },
   "publishConfig": {
     "access": "public"

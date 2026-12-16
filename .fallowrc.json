@@ -1,0 +1,18 @@
+{
+  // This file is JSONC: fallow reads these comments; generic JSON tools may not.
+  "$schema": "./node_modules/fallow/schema.json",
+  // Run by hand or spawned by a test, so no import reaches them.
+  "supportEntry": ["scripts/*.ts", "test/lease-owner.ts", "test/shared-mount-check.ts"],
+  // Inputs that test/check-pure-modules.test.ts reads as text; they are not project code.
+  "ignorePatterns": ["test/fixtures/**"],
+  // util-linux flock is provided by the OS (the test image installs it), not by a package.
+  "ignoreBinaries": ["flock"],
+  "baselines": {
+    "deadCode": "fallow-baseline.json"
+  },
+  "duplicates": {
+    // Hide pair-only clones; focus on widespread copy-paste.
+    "minOccurrences": 3
+  },
+  "rules": {}
+}
