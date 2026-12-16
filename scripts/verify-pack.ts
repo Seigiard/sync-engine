@@ -54,23 +54,32 @@ try {
   const packedFiles = await inventory(join(extracted, "package"));
   const sources = (await readdir(join(root, "src"))).map((name) => join("src", name));
   const expected = ["README.md", "package.json", ...sources].sort();
-  expect(JSON.stringify(packedFiles) === JSON.stringify(expected), `inventory differs:\n packed:   ${packedFiles.join(", ")}\n expected: ${expected.join(", ")}`);
+  expect(
+    JSON.stringify(packedFiles) === JSON.stringify(expected),
+    `inventory differs:\n packed:   ${packedFiles.join(", ")}\n expected: ${expected.join(", ")}`,
+  );
 
   for (const file of packedFiles.filter((name) => name !== "package.json")) {
     const same = Buffer.compare(await readFile(join(extracted, "package", file)), await readFile(join(root, file))) === 0;
     expect(same, `${file} differs from the checkout`);
   }
 
-  console.log(JSON.stringify({
-    package: `${manifest.name}@${manifest.version}`,
-    commit,
-    archive,
-    bytes: bytes.byteLength,
-    sha256: createHash("sha256").update(bytes).digest("hex"),
-    integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
-    inventory: packedFiles,
-    peerDependencies: packed.peerDependencies,
-  }, null, 2));
+  console.log(
+    JSON.stringify(
+      {
+        package: `${manifest.name}@${manifest.version}`,
+        commit,
+        archive,
+        bytes: bytes.byteLength,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+        inventory: packedFiles,
+        peerDependencies: packed.peerDependencies,
+      },
+      null,
+      2,
+    ),
+  );
 } finally {
   await rm(extracted, { recursive: true, force: true });
 }

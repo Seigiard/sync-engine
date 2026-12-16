@@ -20,22 +20,35 @@ test("scope shutdown closes pass admission before awaiting a started publication
   const release = Promise.withResolvers<void>();
   let held = false;
   const options = {
-    sourcePath, outputPath,
+    sourcePath,
+    outputPath,
     freshness: { describe: (path: string) => ({ sourcePaths: [path], resultKind: "document", processingVersion: "1", outputPaths: ["published"] }) },
     declare: () => Effect.succeed({ work: ["document"], publish: Effect.void }),
-    handle: (_path: string) => io(async () => {
-      await Bun.write(join(outputPath, "published"), await readFile(join(sourcePath, "document"), "utf8"));
-      if (held) { entered.resolve(); await release.promise; }
-      return [];
-    }),
+    handle: (_path: string) =>
+      io(async () => {
+        await Bun.write(join(outputPath, "published"), await readFile(join(sourcePath, "document"), "utf8"));
+        if (held) {
+          entered.resolve();
+          await release.promise;
+        }
+        return [];
+      }),
   };
   const controller = new AbortController();
   let finished = false;
-  const running = Effect.runPromiseExit(Effect.scoped(Effect.gen(function* () {
-    const session = yield* openLiveSynchronization(options);
-    opened.resolve(session);
-    yield* Effect.never;
-  })), { signal: controller.signal }).then((exit) => { finished = true; return exit; });
+  const running = Effect.runPromiseExit(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const session = yield* openLiveSynchronization(options);
+        opened.resolve(session);
+        yield* Effect.never;
+      }),
+    ),
+    { signal: controller.signal },
+  ).then((exit) => {
+    finished = true;
+    return exit;
+  });
   try {
     const session = await opened.promise;
     held = true;
@@ -57,10 +70,23 @@ test("scope shutdown closes pass admission before awaiting a started publication
     held = false;
     await Effect.runPromise(Effect.scoped(openLiveSynchronization(options)));
     // #then admission was closed immediately and startup repaired the actual artifact
-    expect({ during, stopped: await Effect.runPromise(session.status), interrupted: Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause), published: await readFile(join(outputPath, "published"), "utf8") }).toEqual({
+    expect({
+      during,
+      stopped: await Effect.runPromise(session.status),
+      interrupted: Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause),
+      published: await readFile(join(outputPath, "published"), "utf8"),
+    }).toEqual({
       during: { admission: "rejected", notification: "rejected", state: "stopped", finished: false },
-      stopped: { state: "stopped", pass: null, followUp: null, failure: null, availability: "minimum-publication", work: { state: "stopped", pending: 0, active: null, errors: [] } },
-      interrupted: true, published: "Current document",
+      stopped: {
+        state: "stopped",
+        pass: null,
+        followUp: null,
+        failure: null,
+        availability: "minimum-publication",
+        work: { state: "stopped", pending: 0, active: null, errors: [] },
+      },
+      interrupted: true,
+      published: "Current document",
     });
   } finally {
     release.resolve();
@@ -81,23 +107,40 @@ test("shutdown during initial traversal leaves prior output intact and releases 
   await Bun.write(join(outputPath, "published"), "Previous publication");
   const controller = new AbortController();
   const options = {
-    sourcePath, outputPath,
+    sourcePath,
+    outputPath,
     declare: () => Effect.succeed({ work: ["folder/document"], publish: Effect.void }),
-    handle: (path: string) => io(async () => {
-      await Bun.write(join(outputPath, "published"), await readFile(join(sourcePath, path), "utf8"));
-      return [];
-    }),
+    handle: (path: string) =>
+      io(async () => {
+        await Bun.write(join(outputPath, "published"), await readFile(join(sourcePath, path), "utf8"));
+        return [];
+      }),
   };
   try {
     // #when shutdown is delivered from the public source-filter boundary during traversal
-    const exit = await Effect.runPromiseExit(Effect.scoped(openLiveSynchronization({
-      ...options, includeSource: () => { controller.abort(); return true; },
-    })), { signal: controller.signal });
+    const exit = await Effect.runPromiseExit(
+      Effect.scoped(
+        openLiveSynchronization({
+          ...options,
+          includeSource: () => {
+            controller.abort();
+            return true;
+          },
+        }),
+      ),
+      { signal: controller.signal },
+    );
     const before = await readFile(join(outputPath, "published"), "utf8");
     await Effect.runPromise(Effect.scoped(openLiveSynchronization(options)));
     // #then the cancelled scan did not publish and a fresh owner can rediscover current work
-    expect({ interrupted: Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause), before, after: await readFile(join(outputPath, "published"), "utf8") }).toEqual({
-      interrupted: true, before: "Previous publication", after: "Current nested source",
+    expect({
+      interrupted: Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause),
+      before,
+      after: await readFile(join(outputPath, "published"), "utf8"),
+    }).toEqual({
+      interrupted: true,
+      before: "Previous publication",
+      after: "Current nested source",
     });
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -119,22 +162,29 @@ test("shutdown joins an admitted cleanup handler before releasing output ownersh
   let later = false;
   let removed: boolean | undefined;
   const options = {
-    sourcePath, outputPath,
+    sourcePath,
+    outputPath,
     declare: () => Effect.succeed({ work: ["cleanup"], publish: Effect.void }),
-    handle: (_work: string, cleanup?: BoundCleanup) => Effect.gen(function* () {
-      if (!later) return [];
-      yield* Effect.sync(() => entered.resolve());
-      yield* io(() => release.promise);
-      removed = yield* (cleanup?.(["obsolete"]) ?? Effect.succeed(false));
-      return [];
-    }).pipe(Effect.uninterruptible),
+    handle: (_work: string, cleanup?: BoundCleanup) =>
+      Effect.gen(function* () {
+        if (!later) return [];
+        yield* Effect.sync(() => entered.resolve());
+        yield* io(() => release.promise);
+        removed = yield* cleanup?.(["obsolete"]) ?? Effect.succeed(false);
+        return [];
+      }).pipe(Effect.uninterruptible),
   };
   const controller = new AbortController();
-  const running = Effect.runPromiseExit(Effect.scoped(Effect.gen(function* () {
-    const session = yield* openLiveSynchronization(options);
-    opened.resolve(session);
-    yield* Effect.never;
-  })), { signal: controller.signal });
+  const running = Effect.runPromiseExit(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const session = yield* openLiveSynchronization(options);
+        opened.resolve(session);
+        yield* Effect.never;
+      }),
+    ),
+    { signal: controller.signal },
+  );
   try {
     const session = await opened.promise;
     later = true;

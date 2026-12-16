@@ -15,9 +15,11 @@
     "url": "https://github.com/Seigiard/sync-engine.git"
   },
   "scripts": {
-    "check": "bun run lint && bun run typecheck && bun run fallow && bun run check:pure-modules && bun test",
+    "check": "bun run lint && bun run format:check && bun run typecheck && bun run fallow && bun run check:pure-modules && bun test",
     "check:pure-modules": "bun scripts/check-pure-modules.ts",
     "lint": "oxlint --deny-warnings src test scripts",
+    "format": "oxfmt src test scripts",
+    "format:check": "oxfmt --check src test scripts",
     "typecheck": "tsc --noEmit",
     "fallow": "fallow dead-code && fallow dupes && fallow architecture && fallow health --complexity",
     "test": "bun test",
@@ -33,6 +35,7 @@
     "effect": "4.0.1",
     "fallow": "3.58.0",
     "lefthook": "2.2.1",
+    "oxfmt": "0.83.0",
     "oxlint": "1.87.0",
     "typescript": "5.9.3"
   },

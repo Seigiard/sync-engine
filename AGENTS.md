@@ -18,11 +18,11 @@ docker compose -f docker-compose.test.yml run --rm engine-test bun test test/wor
 docker compose -f docker-compose.test.yml run --rm engine-test bun test test/live.test.ts -t "<name>"
 ```
 
-Compose bind-mounts `src`, `test`, `scripts`, `tsconfig.json`, `bunfig.toml`, `.fallowrc.json`, `fallow-baseline.json` and `fallow-health-baseline.json`; pass `--build` after a change to `package.json` or `bun.lock`.
+Compose bind-mounts `src`, `test`, `scripts`, `tsconfig.json`, `bunfig.toml`, `.fallowrc.json`, `fallow-baseline.json`, `fallow-health-baseline.json` and `.oxfmtrc.json`; pass `--build` after a change to `package.json` or `bun.lock`.
 
-Host-safe, after `bun install`: `bun run lint`, `bun run typecheck`, `bun run fallow`, `mise run check:repo`. The model check is the one test free of `flock`, and the calibration baseline runs it on the host: `bun scripts/calibrate-live-model.ts --only none`.
+Host-safe, after `bun install`: `bun run lint`, `bun run format` (oxfmt writes in place), `bun run typecheck`, `bun run fallow`, `mise run check:repo`. The model check is the one test free of `flock`, and the calibration baseline runs it on the host: `bun scripts/calibrate-live-model.ts --only none`.
 
-`bun install` installs Lefthook from `lefthook.yml` in Git checkouts. Before commit, it scans staged changes for secrets and typos, lints staged code with Oxlint, re-stages fixes, and runs the full typecheck when TypeScript is staged. Before push, it runs the whole-project checks that need no Docker. Installs without `.git`, including Docker builds and published-package installs, skip hook setup. The full test suite uses the Docker commands above.
+`bun install` installs Lefthook from `lefthook.yml` in Git checkouts. Before commit, it scans staged changes for secrets and typos, lints and formats staged code with Oxlint and oxfmt, re-stages fixes, and runs the full typecheck when TypeScript is staged. Before push, it runs the whole-project checks that need no Docker. Installs without `.git`, including Docker builds and published-package installs, skip hook setup. The full test suite uses the Docker commands above.
 
 Manual checks:
 

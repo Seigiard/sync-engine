@@ -44,11 +44,7 @@ export function encodeResultIdentity(descriptor: Pick<FreshnessIdentity, "result
 }
 
 export function encodeSourceStamp(stamp: FreshnessSourceStamp): string {
-  return JSON.stringify([
-    stamp.processingVersion,
-    stamp.check,
-    stamp.sources.map((source) => [source.path, source.size, source.mtimeMs, source.digest]),
-  ]);
+  return JSON.stringify([stamp.processingVersion, stamp.check, stamp.sources.map((source) => [source.path, source.size, source.mtimeMs, source.digest])]);
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -56,8 +52,5 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isFreshnessIdentity(value: unknown): value is [string, string[]] {
-  return Array.isArray(value)
-    && typeof value[0] === "string"
-    && Array.isArray(value[1])
-    && value[1].every((item: unknown) => typeof item === "string");
+  return Array.isArray(value) && typeof value[0] === "string" && Array.isArray(value[1]) && value[1].every((item: unknown) => typeof item === "string");
 }

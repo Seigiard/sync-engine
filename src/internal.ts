@@ -15,7 +15,9 @@ export interface InternalOpening<W, E> {
 }
 
 /** Acquires and publishes an opening without committing freshness. */
-export function openSynchronizationInternal<W, E, R>(options: InitialPass<W, E, R>): Effect.Effect<InternalOpening<W, E | FreshnessFailed>, E | FreshnessFailed | ScanFailed | OutputOwnershipFailed, R | Scope.Scope> {
+export function openSynchronizationInternal<W, E, R>(
+  options: InitialPass<W, E, R>,
+): Effect.Effect<InternalOpening<W, E | FreshnessFailed>, E | FreshnessFailed | ScanFailed | OutputOwnershipFailed, R | Scope.Scope> {
   return Effect.gen(function* () {
     // Validate before creating output directories, including aliases through existing symlinks.
     const source = yield* Effect.tryPromise({
@@ -44,10 +46,13 @@ export function openSynchronizationInternal<W, E, R>(options: InitialPass<W, E, 
     const commitFreshness = owned.admit(rawFreshness.commit);
     const synchronization: Synchronization<W, E | FreshnessFailed> = {
       ...scheduler,
-      submit: (work, input) => owned.admit(Effect.gen(function* () {
-        yield* input === undefined ? rawFreshness.invalidateWork(work) : rawFreshness.invalidate(input);
-        yield* scheduler.submit(work);
-      })),
+      submit: (work, input) =>
+        owned.admit(
+          Effect.gen(function* () {
+            yield* input === undefined ? rawFreshness.invalidateWork(work) : rawFreshness.invalidate(input);
+            yield* scheduler.submit(work);
+          }),
+        ),
       awaitCompletion: Effect.suspend(() => owned.check(scheduler.awaitCompletion)),
     };
     yield* plan.publish;

@@ -7,7 +7,11 @@ import { acquireOutputTree, openLiveSynchronization, startLiveSynchronization } 
 
 const io = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (cause) => new Error(String(cause)) }).pipe(Effect.uninterruptible);
 
-const exists = (path: string) => access(path).then(() => true, () => false);
+const exists = (path: string) =>
+  access(path).then(
+    () => true,
+    () => false,
+  );
 
 function gate() {
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -105,7 +109,10 @@ test("a failed first pass without usable output fails the open", async () => {
           recovery: { existing: Effect.succeed(false) },
           declare: () => Effect.succeed({ work: ["document"], publish: Effect.void }),
           handle: copyDocument(sourcePath, outputPath),
-        }).pipe(Effect.as("opened"), Effect.catchTag("ScanFailed", () => Effect.succeed("scan failed"))),
+        }).pipe(
+          Effect.as("opened"),
+          Effect.catchTag("ScanFailed", () => Effect.succeed("scan failed")),
+        ),
       ),
     );
     // #then recovery does not turn an empty deployment into a served one
@@ -130,7 +137,8 @@ test("a pass failing after the minimum was published is served, and not a failed
             recovery: { existing: Effect.succeed(false) },
             declare: () => Effect.succeed({ minimum: ["minimum"], work: ["remaining"], publish: Effect.void }),
             onMinimum: Effect.void,
-            handle: (work: string) => (work === "minimum" ? io(async () => (await Bun.write(join(outputPath, "minimum"), "ready"), [])) : Effect.fail(new Error("Remaining failed"))),
+            handle: (work: string) =>
+              work === "minimum" ? io(async () => (await Bun.write(join(outputPath, "minimum"), "ready"), [])) : Effect.fail(new Error("Remaining failed")),
           });
           const status = yield* session.status;
 
@@ -206,7 +214,7 @@ test("a disabled timer leaves a failed session waiting for a request", async () 
           });
           yield* io(() => Bun.sleep(400));
 
-          return (yield* io(() => readFile(join(outputPath, "reference"), "utf8")));
+          return yield* io(() => readFile(join(outputPath, "reference"), "utf8"));
         }),
       ),
     );

@@ -50,7 +50,9 @@ export function createWorkScheduler<W, E, R>(options: WorkOptions<W, E, R>): Eff
     const enqueue = (work: readonly W[]) => {
       const keys = work.map((item) => options.key?.(item));
       const latest = new Map<string, number>();
-      keys.forEach((key, index) => { if (key !== undefined) latest.set(key, index); });
+      keys.forEach((key, index) => {
+        if (key !== undefined) latest.set(key, index);
+      });
       if (latest.size > 0) {
         let kept = 0;
         for (const item of pending) {
@@ -67,7 +69,7 @@ export function createWorkScheduler<W, E, R>(options: WorkOptions<W, E, R>): Eff
 
     const clearError = (work: W) => {
       const key = options.failureKey?.(work);
-      const index = errors.findIndex((error) => key === undefined ? Object.is(error.work, work) : options.failureKey?.(error.work) === key);
+      const index = errors.findIndex((error) => (key === undefined ? Object.is(error.work, work) : options.failureKey?.(error.work) === key));
       if (index !== -1) errors.splice(index, 1);
     };
 
@@ -109,34 +111,36 @@ export function createWorkScheduler<W, E, R>(options: WorkOptions<W, E, R>): Eff
         yield* Queue.take(wake);
         if (state === "failed" || state === "stopped") continue;
         while (state === "working" && pending.length > 0) {
-          const step = yield* Effect.exit(Effect.gen(function* () {
-            const runnable = takeRunnable();
-            if (!runnable.found) return "blocked" as const;
-            const work = runnable.work;
-            const activeKey = options.key?.(work);
-            active.push(work);
-            if (activeKey !== undefined) activeKeys.add(activeKey);
-            const exit = yield* Effect.exit(Effect.suspend(() => options.handle(work)));
-            removeActive(work);
-            if (activeKey !== undefined) activeKeys.delete(activeKey);
-            if (state !== "working") return "stopped" as const;
-            if (Exit.isFailure(exit)) {
-              if (exit.cause.reasons.every((reason) => reason._tag === "Fail")) {
-                clearError(work);
-                errors.push({ work, cause: exit.cause });
-                wakeWorkers();
-                completeIfDrained();
-                return "continue" as const;
+          const step = yield* Effect.exit(
+            Effect.gen(function* () {
+              const runnable = takeRunnable();
+              if (!runnable.found) return "blocked" as const;
+              const work = runnable.work;
+              const activeKey = options.key?.(work);
+              active.push(work);
+              if (activeKey !== undefined) activeKeys.add(activeKey);
+              const exit = yield* Effect.exit(Effect.suspend(() => options.handle(work)));
+              removeActive(work);
+              if (activeKey !== undefined) activeKeys.delete(activeKey);
+              if (state !== "working") return "stopped" as const;
+              if (Exit.isFailure(exit)) {
+                if (exit.cause.reasons.every((reason) => reason._tag === "Fail")) {
+                  clearError(work);
+                  errors.push({ work, cause: exit.cause });
+                  wakeWorkers();
+                  completeIfDrained();
+                  return "continue" as const;
+                }
+                failDefect(exit.cause);
+                return "failed" as const;
               }
-              failDefect(exit.cause);
-              return "failed" as const;
-            }
-            clearError(work);
-            // No yield may occur between clearing active state and enqueueing required work.
-            enqueue(exit.value);
-            wakeWorkers();
-            return "continue" as const;
-          }));
+              clearError(work);
+              // No yield may occur between clearing active state and enqueueing required work.
+              enqueue(exit.value);
+              wakeWorkers();
+              return "continue" as const;
+            }),
+          );
           if (Exit.isFailure(step)) {
             failDefect(step.cause);
             return;
@@ -149,33 +153,38 @@ export function createWorkScheduler<W, E, R>(options: WorkOptions<W, E, R>): Eff
     });
 
     yield* Effect.forEach(Array.from({ length: concurrency }), () => Effect.forkScoped(consume), { discard: true });
-    yield* Effect.addFinalizer(() => Effect.sync(() => {
-      state = "stopped";
-      pending.length = 0;
-      active.length = 0;
-      activeKeys.clear();
-      Deferred.doneUnsafe(completion, Effect.interrupt);
-    }));
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        state = "stopped";
+        pending.length = 0;
+        active.length = 0;
+        activeKeys.clear();
+        Deferred.doneUnsafe(completion, Effect.interrupt);
+      }),
+    );
 
     return {
-      submit: (work) => Effect.suspend(() => {
-        if (failure !== undefined) return Effect.failCause(failure);
-        if (state === "stopped") return Effect.interrupt;
-        if (work.length === 0) return Effect.void;
-        return Effect.gen(function* () {
-          const exit = yield* Effect.exit(Effect.sync(() => {
-            const wasComplete = state === "complete" || state === "complete-with-errors";
-            if (wasComplete) completion = Deferred.makeUnsafe<void, E>();
-            state = "working";
-            enqueue(work);
-            wakeWorkers();
-          }));
-          if (Exit.isFailure(exit)) {
-            failDefect(exit.cause);
-            return yield* Effect.failCause(exit.cause);
-          }
-        });
-      }),
+      submit: (work) =>
+        Effect.suspend(() => {
+          if (failure !== undefined) return Effect.failCause(failure);
+          if (state === "stopped") return Effect.interrupt;
+          if (work.length === 0) return Effect.void;
+          return Effect.gen(function* () {
+            const exit = yield* Effect.exit(
+              Effect.sync(() => {
+                const wasComplete = state === "complete" || state === "complete-with-errors";
+                if (wasComplete) completion = Deferred.makeUnsafe<void, E>();
+                state = "working";
+                enqueue(work);
+                wakeWorkers();
+              }),
+            );
+            if (Exit.isFailure(exit)) {
+              failDefect(exit.cause);
+              return yield* Effect.failCause(exit.cause);
+            }
+          });
+        }),
       awaitCompletion: Effect.suspend(() => Deferred.await(completion)),
       status: Effect.sync(() => ({ state, pending: pending.length, active: active.length === 0 ? null : active[0]!, errors: [...errors] })),
     };
