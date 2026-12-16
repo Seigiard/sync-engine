@@ -27,6 +27,8 @@ pre-push:
       run: bun run fallow
     - name: pure-modules
       run: bun run check:pure-modules
+    - name: effect-rules
+      run: bun run check:effect-rules
     - name: workflows
       run: mise x -- jactionlint
     - name: markdown
