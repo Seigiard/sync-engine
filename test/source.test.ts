@@ -1,30 +1,21 @@
 import { test, expect } from "bun:test";
 import { Array as Arr, Effect, Exit } from "effect";
-import { engineStatePath, observeSourcePath, openSynchronization, readSourceDirectory, removeAssociatedOutputs, type SourceFileSystem } from "../src/index.ts";
-import { inspectFile, runWithTestPlatform, testPlatform } from "./platform.ts";
+import {
+  engineStatePath,
+  nativeSourceFileSystem,
+  observeSourcePath,
+  openSynchronization,
+  readSourceDirectory,
+  removeAssociatedOutputs,
+  type SourceFileSystem,
+} from "../src/index.ts";
+import { runWithTestPlatform, testPlatform } from "./platform.ts";
 
 const temporaryRoot = (prefix: string) =>
   Effect.gen(function* () {
     const { fs } = yield* testPlatform;
     return yield* Effect.acquireRelease(fs.makeTempDirectory({ prefix }), (root) => fs.remove(root, { recursive: true, force: true }).pipe(Effect.orDie));
   });
-
-const sourceStat = (filePath: string) =>
-  runWithTestPlatform(inspectFile(filePath)).then(({ size, mtimeMs, type }) => ({
-    size,
-    mtimeMs,
-    isFile: () => type === "File",
-    isDirectory: () => type === "Directory",
-    isSymbolicLink: () => type === "SymbolicLink",
-  }));
-
-const readDirectory = (directory: string) =>
-  runWithTestPlatform(
-    Effect.gen(function* () {
-      const { fs } = yield* testPlatform;
-      return yield* fs.readDirectory(directory);
-    }),
-  );
 
 type BoundCleanup = (outputs: readonly string[]) => Effect.Effect<boolean, Error>;
 
@@ -74,8 +65,9 @@ test("an unavailable source root retains declared output", () =>
       yield* fs.makeDirectory(path.join(outputPath, "gone"), { recursive: true });
       yield* fs.writeFileString(outputFile, "Previous result");
       const fault: SourceFileSystem = {
-        lstat: (path) => (path === sourcePath ? Promise.reject(Object.assign(new Error("Unreadable source root"), { code: "EACCES" })) : sourceStat(path)),
-        readdir: readDirectory,
+        lstat: (path) =>
+          path === sourcePath ? Promise.reject(Object.assign(new Error("Unreadable source root"), { code: "EACCES" })) : nativeSourceFileSystem.lstat(path),
+        readdir: nativeSourceFileSystem.readdir,
       };
 
       // #when cleanup cannot establish source-root authority
@@ -113,8 +105,9 @@ test("an incomplete parent read retains declared output", () =>
       yield* fs.makeDirectory(path.join(outputPath, "folder"), { recursive: true });
       yield* fs.writeFileString(outputFile, "Previous result");
       const fault: SourceFileSystem = {
-        lstat: (path) => (path === childPath ? Promise.reject(Object.assign(new Error("Missing during read"), { code: "ENOENT" })) : sourceStat(path)),
-        readdir: readDirectory,
+        lstat: (path) =>
+          path === childPath ? Promise.reject(Object.assign(new Error("Missing during read"), { code: "ENOENT" })) : nativeSourceFileSystem.lstat(path),
+        readdir: nativeSourceFileSystem.readdir,
       };
 
       // #when the parent listing contradicts the failed child stat
@@ -149,7 +142,7 @@ test("an incomplete source observation retains results but confirmed removal per
       yield* fs.makeDirectory(path.join(outputPath, "folder"), { recursive: true });
       yield* fs.writeFileString(path.join(outputPath, "folder", "result"), "Previous result");
       const fault = {
-        lstat: sourceStat,
+        lstat: nativeSourceFileSystem.lstat,
         readdir: (_path: string): Promise<string[]> => Promise.reject(Object.assign(new Error("Unreadable folder"), { code: "EACCES" })),
       };
 
