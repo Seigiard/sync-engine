@@ -132,6 +132,29 @@ export function openFreshness<W, E, R>(
       return true;
     };
 
+    const handleAndInvalidateDownstream = (work: W, cleanup?: OutputCleanup): Effect.Effect<readonly W[], E | FreshnessFailed, R> =>
+      Effect.gen(function* () {
+        const downstream = yield* options.handle(work, cleanup);
+        // A returned dependency must run even when its own source stamp is unchanged.
+        let invalidatedDownstream = false;
+        for (const item of downstream) {
+          const dependent = options.freshness?.describe(item);
+          if (dependent) {
+            invalidateKey(identity(dependent));
+            invalidatedDownstream = true;
+          }
+        }
+        if (invalidatedDownstream) yield* io(save);
+        return downstream;
+      });
+    /** Keeps the result as a commit candidate only if its sources, outputs and revision held still while it ran. */
+    const retainIfUnchanged = (descriptor: ResultDescriptor, key: string, before: string, revision: number): Effect.Effect<void, FreshnessFailed> =>
+      Effect.gen(function* () {
+        const after = yield* io(() => stamp(descriptor));
+        const present = yield* io(() => outputsExist(descriptor));
+        if (revision === revisions.get(key) && before === after && present) candidates.set(key, { descriptor, stamp: before, revision });
+      });
+
     return {
       beginBatch: Effect.sync(() => {
         failed = false;
@@ -157,30 +180,15 @@ export function openFreshness<W, E, R>(
       handle: (work: W, cleanup?: OutputCleanup): Effect.Effect<readonly W[], E | FreshnessFailed, R> =>
         Effect.gen(function* () {
           const descriptor = options.freshness?.describe(work);
-          const key = descriptor && identity(descriptor);
-          const before = descriptor && (yield* io(() => stamp(descriptor)));
-          if (descriptor && key !== undefined && records.get(key) === before && (yield* io(() => outputsExist(descriptor)))) return [];
-          if (key !== undefined) {
-            invalidateKey(key);
-            yield* io(save);
-          }
-          const revision = key === undefined ? 0 : revisions.get(key)!;
-          const downstream = yield* options.handle(work, cleanup);
-          // A returned dependency must run even when its own source stamp is unchanged.
-          let invalidatedDownstream = false;
-          for (const item of downstream) {
-            const dependent = options.freshness?.describe(item);
-            if (dependent) {
-              invalidateKey(identity(dependent));
-              invalidatedDownstream = true;
-            }
-          }
-          if (invalidatedDownstream) yield* io(save);
-          if (descriptor && key !== undefined && before !== undefined) {
-            const after = yield* io(() => stamp(descriptor));
-            const present = yield* io(() => outputsExist(descriptor));
-            if (revision === revisions.get(key) && before === after && present) candidates.set(key, { descriptor, stamp: before, revision });
-          }
+          if (!descriptor) return yield* handleAndInvalidateDownstream(work, cleanup);
+          const key = identity(descriptor);
+          const before = yield* io(() => stamp(descriptor));
+          if (records.get(key) === before && (yield* io(() => outputsExist(descriptor)))) return [];
+          invalidateKey(key);
+          yield* io(save);
+          const revision = revisions.get(key)!;
+          const downstream = yield* handleAndInvalidateDownstream(work, cleanup);
+          yield* retainIfUnchanged(descriptor, key, before, revision);
           return downstream;
         }).pipe(
           Effect.onExit((exit) =>

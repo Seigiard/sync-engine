@@ -17,7 +17,7 @@ export type Availability = "prior-output" | "minimum-publication";
 
 export const INITIAL: PassRequest = { kind: "initial", force: false, changedPaths: [] };
 
-export type FollowUpKind = Exclude<PassRequest["kind"], "initial">;
+type FollowUpKind = Exclude<PassRequest["kind"], "initial">;
 
 /** Accepted request data. `kind` is null only in `Payload.empty`, the value that holds no request. */
 export interface Payload {
@@ -44,16 +44,16 @@ export const Payload = {
   },
 };
 
-export type Outcome<C> = { readonly tag: "complete" } | { readonly tag: "complete-with-errors" } | { readonly tag: "failed"; readonly cause: C };
+type Outcome<C> = { readonly tag: "complete" } | { readonly tag: "complete-with-errors" } | { readonly tag: "failed"; readonly cause: C };
 
 /** `carried`: due from before this attempt. `arrived`: a request was admitted during this attempt. */
-export type Due = "none" | "carried" | "arrived";
+type Due = "none" | "carried" | "arrived";
 
 /**
  * Busy phases (`opening`, `passing`, `closing`) own the outstanding completion generation `ids.gen`.
  * A pass is unclaimed (`declared: null`) until it claims its request for `declare`; requests until then join it.
  */
-export type Phase<C> =
+type Phase<C> =
   | { readonly tag: "opening"; readonly attempt: number; readonly freshness: "pending" | "ready"; readonly due: Due }
   | {
       readonly tag: "passing";
@@ -68,7 +68,7 @@ export type Phase<C> =
   | { readonly tag: "waiting"; readonly cause: C };
 
 /** Last allocated identities. `gen` is always the current completion generation. */
-export interface Ids {
+interface Ids {
   readonly attempt: number;
   readonly pass: number;
   readonly gen: number;
@@ -112,7 +112,7 @@ export type Command<C> =
   | { readonly tag: "settleCompletion"; readonly gen: number; readonly exit: Settlement<C> }
   | { readonly tag: "settleReady"; readonly exit: Settlement<C> };
 
-export interface Step<C> {
+interface Step<C> {
   readonly state: Session<C>;
   readonly commands: readonly Command<C>[];
   /** Set only for `request` events. */
@@ -148,7 +148,7 @@ export function invalidationTarget<C>(state: Session<C>): number | null {
   return phase.tag === "passing" || phase.tag === "running" ? phase.attempt : null;
 }
 
-export interface LiveView<C> {
+interface LiveView<C> {
   readonly state: "working" | "complete" | "complete-with-errors" | "failed" | "stopped";
   readonly pass: PassRequest | null;
   readonly followUp: PassRequest | null;
@@ -264,119 +264,160 @@ function endAttempt<C>(state: Live<C>, attempt: number, cause: C, due: Due, owed
   return { state: { ...state, phase: { tag: "closing", attempt, cause, due }, owed, failure: cause }, commands: [command], admission: null };
 }
 
-export function step<C>(state: Session<C>, event: Event<C>): Step<C> {
-  if (state.tag === "stopped") return unchanged(state, event.tag === "request" ? "rejected" : null);
-  if (event.tag === "stop") return stop(state);
-  if (state.tag === "halting") {
-    if (event.tag === "request") return unchanged(state, "rejected");
-    if (event.tag !== "attemptClosed" || event.attempt !== state.attempt) return unchanged(state);
-    const cause = event.cause ?? state.cause;
-    const failure: Settlement<C> = { tag: "failure", cause };
-    const commands: Command<C>[] = [{ tag: "settleCompletion", gen: state.ids.gen, exit: failure }];
-    if (state.ready === "pending") commands.push({ tag: "settleReady", exit: failure });
+type EventOf<C, T extends Event<C>["tag"]> = Extract<Event<C>, { readonly tag: T }>;
+type Halting<C> = Extract<Session<C>, { readonly tag: "halting" }>;
+
+/** Only the halting attempt's close settles a halting session; everything else is rejected or ignored. */
+function stepHalting<C>(state: Halting<C>, event: Event<C>): Step<C> {
+  if (event.tag === "request") return unchanged(state, "rejected");
+  if (event.tag !== "attemptClosed" || event.attempt !== state.attempt) return unchanged(state);
+  const cause = event.cause ?? state.cause;
+  const failure: Settlement<C> = { tag: "failure", cause };
+  const commands: Command<C>[] = [{ tag: "settleCompletion", gen: state.ids.gen, exit: failure }];
+  if (state.ready === "pending") commands.push({ tag: "settleReady", exit: failure });
+  return {
+    state: { tag: "stopped", attempt: state.attempt, failure: cause, availability: state.availability, recovery: state.recovery, ids: state.ids },
+    commands,
+    admission: null,
+  };
+}
+
+function onTick<C>(state: Live<C>): Step<C> {
+  const phase = state.phase;
+  // A reconcile tick carries no payload. While anything runs, the post-pass traversal already covers it.
+  return phase.tag === "running" || phase.tag === "waiting" ? { ...admit(state, Payload.of("reconcile", false, []), null), admission: null } : unchanged(state);
+}
+
+function onUsable<C>(state: Live<C>, event: EventOf<C, "usable">): Step<C> {
+  const phase = state.phase;
+  if (phase.tag !== "opening" || phase.attempt !== event.attempt) return unchanged(state);
+  return unchanged({ ...state, availability: state.availability ?? "minimum-publication" });
+}
+
+function onFreshnessReady<C>(state: Live<C>, event: EventOf<C, "freshnessReady">): Step<C> {
+  const phase = state.phase;
+  if (phase.tag !== "opening" || phase.attempt !== event.attempt || phase.freshness === "ready") return unchanged(state);
+  // Every undischarged payload, not only requests of this opening, must reach freshness before the opening commit.
+  const commands: Command<C>[] = Payload.invalidates(state.owed)
+    ? [{ tag: "invalidate", attempt: phase.attempt, force: state.owed.force, paths: state.owed.paths }]
+    : [];
+  return {
+    state: { ...state, phase: { ...phase, freshness: "ready" }, availability: state.availability ?? "minimum-publication" },
+    commands,
+    admission: null,
+  };
+}
+
+function onOpenOk<C>(state: Live<C>, event: EventOf<C, "openOk">): Step<C> {
+  const phase = state.phase;
+  if (phase.tag !== "opening" || phase.attempt !== event.attempt) return unchanged(state);
+  const owed = event.changes.length > 0 ? Payload.combine(state.owed, watcher(event.changes)) : state.owed;
+  const opened: Live<C> = { ...state, failure: null, ready: "settled" };
+  if (phase.due !== "none" || event.changes.length > 0) {
+    const next = startPass(opened, phase.attempt, owed);
+    return { state: next.state, commands: [next.command, ...readyCommands(state)], admission: null };
+  }
+  return {
+    state: { ...opened, phase: { tag: "running", attempt: phase.attempt, last: { tag: "complete" } }, owed },
+    commands: [...readyCommands(state), { tag: "settleCompletion", gen: state.ids.gen, exit: { tag: "success" } }],
+    admission: null,
+  };
+}
+
+function onOpenFail<C>(state: Live<C>, event: EventOf<C, "openFail">): Step<C> {
+  const phase = state.phase;
+  if (phase.tag !== "opening" || phase.attempt !== event.attempt) return unchanged(state);
+  return endAttempt(state, phase.attempt, event.cause, phase.due, state.owed);
+}
+
+function onPassClaim<C>(state: Live<C>, event: EventOf<C, "passClaim">): Step<C> {
+  const phase = state.phase;
+  if (phase.tag !== "passing" || phase.pass !== event.pass || phase.declared !== null) return unchanged(state);
+  // Scan differences reach `declare` but stay out of the payload: the baseline still holds them if the pass fails.
+  const request = Payload.request(phase.payload);
+  const declared = { ...request, changedPaths: [...new Set([...request.changedPaths, ...event.changes])] };
+  return { state: { ...state, phase: { ...phase, declared } }, commands: [], admission: null, claimed: declared };
+}
+
+function onPassOk<C>(state: Live<C>, event: EventOf<C, "passOk">): Step<C> {
+  const phase = state.phase;
+  if (phase.tag !== "passing" || phase.pass !== event.pass) return unchanged(state);
+  const owed = event.changes.length > 0 ? Payload.combine(state.owed, watcher(event.changes)) : state.owed;
+  const passed: Live<C> = { ...state, failure: null };
+  if (phase.due === "arrived" || event.changes.length > 0) {
+    const next = startPass(passed, phase.attempt, owed);
+    return { state: next.state, commands: [next.command], admission: null };
+  }
+  return {
+    state: { ...passed, phase: { tag: "running", attempt: phase.attempt, last: { tag: event.outcome } }, owed },
+    commands: [{ tag: "settleCompletion", gen: state.ids.gen, exit: { tag: "success" } }],
+    admission: null,
+  };
+}
+
+function onPassFail<C>(state: Live<C>, event: EventOf<C, "passFail">): Step<C> {
+  const phase = state.phase;
+  if (phase.tag !== "passing" || phase.pass !== event.pass) return unchanged(state);
+  // The failed pass is older than anything admitted during it. A committed pass owes nothing again.
+  const owed = event.discharged ? state.owed : Payload.combine(phase.payload, state.owed);
+  if (event.endsAttempt) return endAttempt(state, phase.attempt, event.cause, phase.due, owed);
+  const failed: Live<C> = { ...state, failure: event.cause };
+  if (phase.due === "arrived") {
+    const next = startPass(failed, phase.attempt, owed);
+    return { state: next.state, commands: [next.command], admission: null };
+  }
+  return {
+    state: { ...failed, phase: { tag: "running", attempt: phase.attempt, last: { tag: "failed", cause: event.cause } }, owed },
+    commands: [{ tag: "settleCompletion", gen: state.ids.gen, exit: { tag: "failure", cause: event.cause } }],
+    admission: null,
+  };
+}
+
+function onAttemptClosed<C>(state: Live<C>, event: EventOf<C, "attemptClosed">): Step<C> {
+  const phase = state.phase;
+  if (phase.tag !== "closing" || phase.attempt !== event.attempt) return unchanged(state);
+  const cause = event.cause ?? phase.cause;
+  const closed: Live<C> = { ...state, ready: "settled", failure: cause };
+  // One rule replaces the one-shot retry: only a request admitted during the failed attempt earns another attempt.
+  if (phase.due === "arrived") {
+    const attempt = state.ids.attempt + 1;
     return {
-      state: { tag: "stopped", attempt: state.attempt, failure: cause, availability: state.availability, recovery: state.recovery, ids: state.ids },
-      commands,
+      state: { ...closed, phase: { tag: "opening", attempt, freshness: "pending", due: "carried" }, ids: { ...state.ids, attempt } },
+      commands: [{ tag: "startAttempt", attempt }, ...readyCommands(state)],
       admission: null,
     };
   }
+  return {
+    state: { ...closed, phase: { tag: "waiting", cause } },
+    commands: [...readyCommands(state), { tag: "settleCompletion", gen: state.ids.gen, exit: { tag: "failure", cause } }],
+    admission: null,
+  };
+}
 
-  const phase = state.phase;
+export function step<C>(state: Session<C>, event: Event<C>): Step<C> {
+  if (state.tag === "stopped") return unchanged(state, event.tag === "request" ? "rejected" : null);
+  if (event.tag === "stop") return stop(state);
+  if (state.tag === "halting") return stepHalting(state, event);
   switch (event.tag) {
     case "request":
       return admit(state, event.payload, event.appliedTo);
     case "tick":
-      // A reconcile tick carries no payload. While anything runs, the post-pass traversal already covers it.
-      return phase.tag === "running" || phase.tag === "waiting"
-        ? { ...admit(state, Payload.of("reconcile", false, []), null), admission: null }
-        : unchanged(state);
+      return onTick(state);
     case "usable":
-      if (phase.tag !== "opening" || phase.attempt !== event.attempt) return unchanged(state);
-      return unchanged({ ...state, availability: state.availability ?? "minimum-publication" });
-    case "freshnessReady": {
-      if (phase.tag !== "opening" || phase.attempt !== event.attempt || phase.freshness === "ready") return unchanged(state);
-      // Every undischarged payload, not only requests of this opening, must reach freshness before the opening commit.
-      const commands: Command<C>[] = Payload.invalidates(state.owed)
-        ? [{ tag: "invalidate", attempt: phase.attempt, force: state.owed.force, paths: state.owed.paths }]
-        : [];
-      return {
-        state: { ...state, phase: { ...phase, freshness: "ready" }, availability: state.availability ?? "minimum-publication" },
-        commands,
-        admission: null,
-      };
-    }
-    case "openOk": {
-      if (phase.tag !== "opening" || phase.attempt !== event.attempt) return unchanged(state);
-      const owed = event.changes.length > 0 ? Payload.combine(state.owed, watcher(event.changes)) : state.owed;
-      const opened: Live<C> = { ...state, failure: null, ready: "settled" };
-      if (phase.due !== "none" || event.changes.length > 0) {
-        const next = startPass(opened, phase.attempt, owed);
-        return { state: next.state, commands: [next.command, ...readyCommands(state)], admission: null };
-      }
-      return {
-        state: { ...opened, phase: { tag: "running", attempt: phase.attempt, last: { tag: "complete" } }, owed },
-        commands: [...readyCommands(state), { tag: "settleCompletion", gen: state.ids.gen, exit: { tag: "success" } }],
-        admission: null,
-      };
-    }
+      return onUsable(state, event);
+    case "freshnessReady":
+      return onFreshnessReady(state, event);
+    case "openOk":
+      return onOpenOk(state, event);
     case "openFail":
-      if (phase.tag !== "opening" || phase.attempt !== event.attempt) return unchanged(state);
-      return endAttempt(state, phase.attempt, event.cause, phase.due, state.owed);
-    case "passClaim": {
-      if (phase.tag !== "passing" || phase.pass !== event.pass || phase.declared !== null) return unchanged(state);
-      // Scan differences reach `declare` but stay out of the payload: the baseline still holds them if the pass fails.
-      const request = Payload.request(phase.payload);
-      const declared = { ...request, changedPaths: [...new Set([...request.changedPaths, ...event.changes])] };
-      return { state: { ...state, phase: { ...phase, declared } }, commands: [], admission: null, claimed: declared };
-    }
-    case "passOk": {
-      if (phase.tag !== "passing" || phase.pass !== event.pass) return unchanged(state);
-      const owed = event.changes.length > 0 ? Payload.combine(state.owed, watcher(event.changes)) : state.owed;
-      const passed: Live<C> = { ...state, failure: null };
-      if (phase.due === "arrived" || event.changes.length > 0) {
-        const next = startPass(passed, phase.attempt, owed);
-        return { state: next.state, commands: [next.command], admission: null };
-      }
-      return {
-        state: { ...passed, phase: { tag: "running", attempt: phase.attempt, last: { tag: event.outcome } }, owed },
-        commands: [{ tag: "settleCompletion", gen: state.ids.gen, exit: { tag: "success" } }],
-        admission: null,
-      };
-    }
-    case "passFail": {
-      if (phase.tag !== "passing" || phase.pass !== event.pass) return unchanged(state);
-      // The failed pass is older than anything admitted during it. A committed pass owes nothing again.
-      const owed = event.discharged ? state.owed : Payload.combine(phase.payload, state.owed);
-      if (event.endsAttempt) return endAttempt(state, phase.attempt, event.cause, phase.due, owed);
-      const failed: Live<C> = { ...state, failure: event.cause };
-      if (phase.due === "arrived") {
-        const next = startPass(failed, phase.attempt, owed);
-        return { state: next.state, commands: [next.command], admission: null };
-      }
-      return {
-        state: { ...failed, phase: { tag: "running", attempt: phase.attempt, last: { tag: "failed", cause: event.cause } }, owed },
-        commands: [{ tag: "settleCompletion", gen: state.ids.gen, exit: { tag: "failure", cause: event.cause } }],
-        admission: null,
-      };
-    }
-    case "attemptClosed": {
-      if (phase.tag !== "closing" || phase.attempt !== event.attempt) return unchanged(state);
-      const cause = event.cause ?? phase.cause;
-      const closed: Live<C> = { ...state, ready: "settled", failure: cause };
-      // One rule replaces the one-shot retry: only a request admitted during the failed attempt earns another attempt.
-      if (phase.due === "arrived") {
-        const attempt = state.ids.attempt + 1;
-        return {
-          state: { ...closed, phase: { tag: "opening", attempt, freshness: "pending", due: "carried" }, ids: { ...state.ids, attempt } },
-          commands: [{ tag: "startAttempt", attempt }, ...readyCommands(state)],
-          admission: null,
-        };
-      }
-      return {
-        state: { ...closed, phase: { tag: "waiting", cause } },
-        commands: [...readyCommands(state), { tag: "settleCompletion", gen: state.ids.gen, exit: { tag: "failure", cause } }],
-        admission: null,
-      };
-    }
+      return onOpenFail(state, event);
+    case "passClaim":
+      return onPassClaim(state, event);
+    case "passOk":
+      return onPassOk(state, event);
+    case "passFail":
+      return onPassFail(state, event);
+    case "attemptClosed":
+      return onAttemptClosed(state, event);
   }
 }

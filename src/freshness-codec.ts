@@ -1,4 +1,4 @@
-export interface FreshnessIdentity {
+interface FreshnessIdentity {
   readonly resultKind: string;
   readonly sourcePaths: readonly string[];
 }
@@ -10,7 +10,7 @@ export interface FreshnessSourceSnapshot {
   readonly digest: string | null;
 }
 
-export interface FreshnessSourceStamp {
+interface FreshnessSourceStamp {
   readonly processingVersion: string;
   readonly check: "metadata" | "content";
   readonly sources: readonly FreshnessSourceSnapshot[];
