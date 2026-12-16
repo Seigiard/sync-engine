@@ -1,4 +1,4 @@
-FROM oven/bun:1.4.2-alpine
+FROM oven/bun:1.4.5-alpine
 # Alpine drops superseded package versions, so an apk pin breaks the build; the base image tag pins the release.
 # hadolint ignore=DL3018
 RUN apk add --no-cache util-linux
