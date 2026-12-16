@@ -1,8 +1,5 @@
 import { test, expect } from "bun:test";
-import { mkdir, mkdtemp, readFile, rename, rm, stat, utimes } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { Array as Arr, Cause, DateTime, Effect, Exit, Fiber, Scope, String as Str } from "effect";
+import { Array as Arr, Cause, DateTime, Effect, Exit, Fiber, Option, Scope, String as Str } from "effect";
 import {
   acquireOutputTree,
   openLiveSynchronization,
@@ -13,15 +10,16 @@ import {
 } from "../src/index.ts";
 import { startLiveSynchronizationWithHooks } from "../src/live.ts";
 import { TestFailure } from "./test-failure.ts";
+import { runWithTestPlatform, testPlatform } from "./platform.ts";
 
 const io = <A>(run: () => Promise<A>) =>
   Effect.tryPromise({ try: run, catch: (cause) => TestFailure.make({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 
 const temporaryRoot = (prefix: string) =>
-  Effect.acquireRelease(
-    io(() => mkdtemp(join(tmpdir(), prefix))),
-    (root) => Effect.promise(() => rm(root, { recursive: true, force: true })),
-  );
+  Effect.gen(function* () {
+    const { fs } = yield* testPlatform;
+    return yield* Effect.acquireRelease(fs.makeTempDirectory({ prefix }), (root) => fs.remove(root, { recursive: true, force: true }).pipe(Effect.orDie));
+  });
 
 function gate() {
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -32,14 +30,15 @@ type PassSnapshot = { readonly kind: string; readonly force: boolean; readonly c
 
 test("a source replaced during initial processing converges without a watcher notice", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a real source whose old bytes have been read at a held publication boundary
       const root = yield* temporaryRoot("sync-engine-live-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Earlier source"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Earlier source");
       const entered = gate();
       const release = gate();
       cleanup.push(Effect.sync(() => release.open()));
@@ -60,23 +59,23 @@ test("a source replaced during initial processing converges without a watcher no
               }),
             handle: (path: string) =>
               Effect.gen(function* () {
-                const bytes = yield* io(() => readFile(join(sourcePath, path), "utf8"));
+                const bytes = yield* fs.readFileString(paths.join(sourcePath, path));
                 if (first) {
                   first = false;
                   entered.open();
                   yield* io(() => release.promise);
                 }
-                yield* io(() => Bun.write(join(outputPath, "published"), bytes));
+                yield* fs.writeFileString(paths.join(outputPath, "published"), bytes);
                 return [];
               }).pipe(Effect.uninterruptible),
           });
           yield* session.awaitCompletion;
-          return yield* io(() => readFile(join(outputPath, "published"), "utf8"));
+          return yield* fs.readFileString(paths.join(outputPath, "published"));
         }).pipe(Effect.scoped),
       );
       // #when processing finishes after an unannounced replacement
       yield* io(() => entered.promise);
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Current replacement source"));
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Current replacement source");
       release.open();
       const result = yield* Fiber.join(running);
       // #then the published result reflects the current source, not captured old bytes
@@ -94,14 +93,15 @@ test("a source replaced during initial processing converges without a watcher no
 
 test("a publication failure does not discard an already admitted forced follow-up", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a real published reference and a held update before a real failed read
       const root = yield* temporaryRoot("sync-engine-follow-up-failure-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Original publication"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original publication");
       const entered = gate();
       const release = gate();
       cleanup.push(Effect.sync(() => release.open()));
@@ -118,10 +118,10 @@ test("a publication failure does not discard an already admitted forced follow-u
               publish: Effect.gen(function* () {
                 if (failPublication) {
                   failPublication = false;
-                  yield* io(() => readFile(join(root, "unavailable-publication-target"), "utf8"));
+                  yield* fs.readFileString(paths.join(root, "unavailable-publication-target"));
                 }
-                const awaitedValue0 = yield* io(() => readFile(join(sourcePath, "document"), "utf8"));
-                yield* io(() => Bun.write(join(outputPath, "reference"), awaitedValue0));
+                const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, "document"));
+                yield* fs.writeFileString(paths.join(outputPath, "reference"), awaitedValue0);
               }).pipe(Effect.uninterruptible),
             }),
           handle: (_path: string) =>
@@ -134,7 +134,7 @@ test("a publication failure does not discard an already admitted forced follow-u
               return [];
             }).pipe(Effect.uninterruptible),
         });
-        yield* io(() => Bun.write(join(sourcePath, "document"), "Current publication"));
+        yield* fs.writeFileString(paths.join(sourcePath, "document"), "Current publication");
         hold = true;
         failPublication = true;
         yield* session.requestPass();
@@ -143,7 +143,7 @@ test("a publication failure does not discard an already admitted forced follow-u
         yield* session.requestPass({ force: true });
         release.open();
         yield* session.awaitCompletion;
-        return yield* io(() => readFile(join(outputPath, "reference"), "utf8"));
+        return yield* fs.readFileString(paths.join(outputPath, "reference"));
       }).pipe(Effect.scoped);
       // #then the already admitted pass repairs publication instead of being dropped
       expect(result).toBe("Current publication");
@@ -159,14 +159,15 @@ test("a publication failure does not discard an already admitted forced follow-u
 });
 
 test("a failed later publication does not record freshness for unpublished output", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given an initial retained output whose later live publication will fail
       const root = yield* temporaryRoot("sync-engine-live-publish-before-commit-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Original"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Original");
       const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
       let failPublish = false;
       let handled = 0;
@@ -180,7 +181,7 @@ test("a failed later publication does not record freshness for unpublished outpu
             work: ["note.txt"],
             publish: failPublish
               ? Effect.fail(TestFailure.make({ message: "publish failed" }))
-              : io(() => Bun.write(join(outputPath, "published.txt"), "published")).pipe(Effect.asVoid),
+              : fs.writeFileString(paths.join(outputPath, "published.txt"), "published").pipe(Effect.asVoid),
           }),
         handle: (_path: string) =>
           Effect.sync(() => {
@@ -193,8 +194,8 @@ test("a failed later publication does not record freshness for unpublished outpu
       yield* Effect.gen(function* () {
         const session = yield* openLiveSynchronization(options());
         yield* Effect.gen(function* () {
-          yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Changed!"));
-          yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+          yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Changed!");
+          yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
         }).pipe(Effect.uninterruptible);
         failPublish = true;
         yield* session.requestPass();
@@ -210,14 +211,15 @@ test("a failed later publication does not record freshness for unpublished outpu
   ));
 
 test("a recovered live pass retains output after its failed handler and publication", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a retained result and a later pass whose handler and publication both fail
       const root = yield* temporaryRoot("sync-engine-live-recovered-freshness-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Initial"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Initial");
       const handled: string[] = [];
       let failHandler = false;
       let failPublish = false;
@@ -232,13 +234,13 @@ test("a recovered live pass retains output after its failed handler and publicat
             publish: failPublish ? Effect.fail(TestFailure.make({ message: "publish failed" })) : Effect.void,
           }),
         handle: () =>
-          io(() => readFile(join(sourcePath, "note.txt"), "utf8")).pipe(
+          fs.readFileString(paths.join(sourcePath, "note.txt")).pipe(
             Effect.flatMap((text) => {
               handled.push(text);
               return failHandler
                 ? Effect.fail(TestFailure.make({ message: "handler failed" }))
                 : Effect.gen(function* () {
-                    yield* io(() => Bun.write(join(outputPath, "published.txt"), `Published: ${text}`));
+                    yield* fs.writeFileString(paths.join(outputPath, "published.txt"), `Published: ${text}`);
                     return [] as string[];
                   }).pipe(Effect.uninterruptible);
             }),
@@ -247,12 +249,12 @@ test("a recovered live pass retains output after its failed handler and publicat
 
       const result = yield* Effect.gen(function* () {
         const session = yield* openLiveSynchronization(options);
-        yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Failed"));
+        yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Failed");
         failHandler = true;
         failPublish = true;
         yield* session.requestPass();
         const failed = yield* Effect.exit(session.awaitCompletion);
-        yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Recovered"));
+        yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Recovered");
         failHandler = false;
         failPublish = false;
         yield* session.requestPass();
@@ -262,7 +264,7 @@ test("a recovered live pass retains output after its failed handler and publicat
         yield* session.awaitCompletion;
         return {
           failed: Exit.isFailure(failed),
-          published: yield* io(() => readFile(join(outputPath, "published.txt"), "utf8")),
+          published: yield* fs.readFileString(paths.join(outputPath, "published.txt")),
         };
       }).pipe(Effect.scoped);
       yield* runInitialPass(options);
@@ -277,15 +279,16 @@ test("a recovered live pass retains output after its failed handler and publicat
 
 test("combined requests during processing preserve a forced repair of unchanged sources", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given two real sources and a previously published representation
       const root = yield* temporaryRoot("sync-engine-forced-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "first"), "First original"));
-      yield* io(() => Bun.write(join(sourcePath, "second"), "Second unchanged"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "first"), "First original");
+      yield* fs.writeFileString(paths.join(sourcePath, "second"), "Second unchanged");
       const entered = gate();
       const release = gate();
       cleanup.push(Effect.sync(() => release.open()));
@@ -308,32 +311,32 @@ test("combined requests during processing preserve a forced repair of unchanged 
             }),
           handle: (path: string) =>
             Effect.gen(function* () {
-              const bytes = yield* io(() => readFile(join(sourcePath, path), "utf8"));
+              const bytes = yield* fs.readFileString(paths.join(sourcePath, path));
               if (hold && path === "first") {
                 hold = false;
                 entered.open();
                 yield* io(() => release.promise);
               }
-              yield* io(() => Bun.write(join(outputPath, path), bytes));
+              yield* fs.writeFileString(paths.join(outputPath, path), bytes);
               return [];
             }).pipe(Effect.uninterruptible),
         });
         yield* Effect.gen(function* () {
           hold = true;
-          yield* io(() => Bun.write(join(sourcePath, "first"), "First current replacement"));
+          yield* fs.writeFileString(paths.join(sourcePath, "first"), "First current replacement");
         }).pipe(Effect.uninterruptible);
         yield* session.requestPass();
         yield* io(() => entered.promise);
-        const before = yield* io(() => readFile(join(outputPath, "first"), "utf8"));
-        yield* io(() => Bun.write(join(outputPath, "second"), "Damaged old representation"));
+        const before = yield* fs.readFileString(paths.join(outputPath, "first"));
+        yield* fs.writeFileString(paths.join(outputPath, "second"), "Damaged old representation");
         const admissions = [yield* session.requestPass(), yield* session.requestPass({ force: true }), yield* session.requestPass()];
         release.open();
         yield* session.awaitCompletion;
         return {
           before,
           admissions,
-          first: yield* io(() => readFile(join(outputPath, "first"), "utf8")),
-          second: yield* io(() => readFile(join(outputPath, "second"), "utf8")),
+          first: yield* fs.readFileString(paths.join(outputPath, "first")),
+          second: yield* fs.readFileString(paths.join(outputPath, "second")),
         };
       }).pipe(Effect.scoped);
       // #then prior results stayed available and the combined follow-up retained forced mode
@@ -355,14 +358,15 @@ test("combined requests during processing preserve a forced repair of unchanged 
 });
 
 test("a failed pass exposes its failure while earlier output stays available", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a completed real session whose source root is then removed
       const root = yield* temporaryRoot("sync-engine-pass-failure-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Original publication"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original publication");
 
       const result = yield* Effect.gen(function* () {
         const session = yield* openLiveSynchronization({
@@ -371,13 +375,13 @@ test("a failed pass exposes its failure while earlier output stays available", (
           declare: () => Effect.succeed({ work: ["document"], publish: Effect.void }),
           handle: (path: string) =>
             Effect.gen(function* () {
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, "reference"), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, "reference"), awaitedValue0);
               return [];
             }).pipe(Effect.uninterruptible),
         });
         yield* session.awaitCompletion;
-        yield* io(() => rm(sourcePath, { recursive: true, force: true }));
+        yield* fs.remove(sourcePath, { recursive: true, force: true });
         // #when the next pass cannot read the source
         yield* session.requestPass();
         const outcome = yield* session.awaitCompletion.pipe(
@@ -390,7 +394,7 @@ test("a failed pass exposes its failure while earlier output stays available", (
           outcome,
           state: status.state,
           failure: status.failure !== null ? status.failure.pipe(Cause.pretty, Str.includes(sourcePath)) : null,
-          reference: yield* io(() => readFile(join(outputPath, "reference"), "utf8")),
+          reference: yield* fs.readFileString(paths.join(outputPath, "reference")),
         };
       }).pipe(Effect.scoped);
       // #then the failure is a public fact and the earlier publication is intact
@@ -399,14 +403,15 @@ test("a failed pass exposes its failure while earlier output stays available", (
   ));
 
 test("typed required failures still publish prior results and remain visible in status", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a live session with a previously published required result
       const root = yield* temporaryRoot("sync-engine-live-typed-failure-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Original source"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original source");
 
       const result = yield* Effect.gen(function* () {
         let publishes = 0;
@@ -418,23 +423,23 @@ test("typed required failures still publish prior results and remain visible in 
               work: ["document"],
               publish: Effect.gen(function* () {
                 publishes += 1;
-                const awaitedValue0 = yield* io(() => readFile(join(outputPath, "document"), "utf8"));
-                yield* io(() => Bun.write(join(outputPath, "reference"), `${publishes}:${awaitedValue0}`));
+                const awaitedValue0 = yield* fs.readFileString(paths.join(outputPath, "document"));
+                yield* fs.writeFileString(paths.join(outputPath, "reference"), `${publishes}:${awaitedValue0}`);
               }).pipe(Effect.uninterruptible),
             }),
           handle: (path: string) =>
-            io(() => readFile(join(sourcePath, path), "utf8")).pipe(
+            fs.readFileString(paths.join(sourcePath, path)).pipe(
               Effect.flatMap((bytes) =>
                 bytes === "Broken source"
                   ? Effect.fail(TestFailure.make({ message: "Cannot prepare document" }))
                   : Effect.gen(function* () {
-                      yield* io(() => Bun.write(join(outputPath, path), `Prepared: ${bytes}`));
+                      yield* fs.writeFileString(paths.join(outputPath, path), `Prepared: ${bytes}`);
                       return [];
                     }).pipe(Effect.uninterruptible),
               ),
             ),
         });
-        yield* io(() => Bun.write(join(sourcePath, "document"), "Broken source"));
+        yield* fs.writeFileString(paths.join(sourcePath, "document"), "Broken source");
         // #when required work fails with a typed error during a later live pass
         yield* session.requestPass({ force: true });
         yield* session.awaitCompletion;
@@ -443,8 +448,8 @@ test("typed required failures still publish prior results and remain visible in 
           state: status.state,
           errors: Arr.map(status.work.errors, (error) => error.work),
           publishes,
-          result: yield* io(() => readFile(join(outputPath, "document"), "utf8")),
-          reference: yield* io(() => readFile(join(outputPath, "reference"), "utf8")),
+          result: yield* fs.readFileString(paths.join(outputPath, "document")),
+          reference: yield* fs.readFileString(paths.join(outputPath, "reference")),
         };
       }).pipe(Effect.scoped);
       // #then the pass published with visible errors and retained the prior required result
@@ -459,16 +464,17 @@ test("typed required failures still publish prior results and remain visible in 
   ));
 
 test("failed pass hints merge into an already queued follow-up", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a retained metadata result and a held pass that will fail before freshness invalidation
       const root = yield* temporaryRoot("sync-engine-live-carried-pending-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
       const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Original"));
-      yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Original");
+      yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
       let failNext = false;
 
       const result = yield* Effect.gen(function* () {
@@ -488,14 +494,14 @@ test("failed pass hints merge into an already queued follow-up", () =>
               : Effect.succeed({ work: request.changedPaths.includes("note.txt") ? ["note.txt"] : [], publish: Effect.void }),
           handle: (path: string) =>
             Effect.gen(function* () {
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
               return [];
             }).pipe(Effect.uninterruptible),
         });
         yield* Effect.gen(function* () {
-          yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Changed!"));
-          yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+          yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Changed!");
+          yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
         }).pipe(Effect.uninterruptible);
         failNext = true;
         yield* session.notify(["note.txt"]);
@@ -505,7 +511,7 @@ test("failed pass hints merge into an already queued follow-up", () =>
         failNext = false;
         release.open();
         yield* session.awaitCompletion;
-        return yield* io(() => readFile(join(outputPath, "note.txt"), "utf8"));
+        return yield* fs.readFileString(paths.join(outputPath, "note.txt"));
       }).pipe(Effect.scoped);
       // #then the queued follow-up receives the failed pass hint and repairs equal-stamp output
       expect(result).toBe("Changed!");
@@ -513,14 +519,15 @@ test("failed pass hints merge into an already queued follow-up", () =>
   ));
 
 test("failed forced pass preserves force for an already queued follow-up", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given retained work that only a forced retry will rebuild
       const root = yield* temporaryRoot("sync-engine-live-carried-force-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Original"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Original");
       let failNext = false;
 
       const result = yield* Effect.gen(function* () {
@@ -540,12 +547,12 @@ test("failed forced pass preserves force for an already queued follow-up", () =>
               : Effect.succeed({ work: request.force ? ["note.txt"] : [], publish: Effect.void }),
           handle: (path: string) =>
             Effect.gen(function* () {
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
               return [];
             }).pipe(Effect.uninterruptible),
         });
-        yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Forced"));
+        yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Forced");
         failNext = true;
         yield* session.requestPass({ force: true });
         yield* io(() => entered.promise);
@@ -553,7 +560,7 @@ test("failed forced pass preserves force for an already queued follow-up", () =>
         failNext = false;
         release.open();
         yield* session.awaitCompletion;
-        return yield* io(() => readFile(join(outputPath, "note.txt"), "utf8"));
+        return yield* fs.readFileString(paths.join(outputPath, "note.txt"));
       }).pipe(Effect.scoped);
       // #then the queued follow-up inherits force and rebuilds despite no hint
       expect(result).toBe("Forced");
@@ -561,14 +568,15 @@ test("failed forced pass preserves force for an already queued follow-up", () =>
   ));
 
 test("a later live pass handler defect stops admission and releases the lease", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given an opened live session over a real output tree
       const root = yield* temporaryRoot("sync-engine-live-later-defect-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Original"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original");
       let defect = false;
 
       const result = yield* Effect.gen(function* () {
@@ -580,13 +588,13 @@ test("a later live pass handler defect stops admission and releases the lease", 
             defect
               ? Effect.die("later handler defect")
               : Effect.gen(function* () {
-                  const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-                  yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+                  const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+                  yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
                   return [];
                 }).pipe(Effect.uninterruptible),
         });
         defect = true;
-        yield* io(() => Bun.write(join(sourcePath, "document"), "Changed"));
+        yield* fs.writeFileString(paths.join(sourcePath, "document"), "Changed");
         yield* session.requestPass({ force: true });
         const failed = yield* Effect.exit(session.awaitCompletion);
         const admission = yield* session.requestPass();
@@ -601,16 +609,17 @@ test("a later live pass handler defect stops admission and releases the lease", 
   ));
 
 test("later live pass defects from scan declare publish and handle end the attempt", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       const cases = ["scan", "declare", "publish", "handle"] as const;
       for (const defect of cases) {
         // #given an opened live session for each pass phase that can defect
         const root = yield* temporaryRoot(`sync-engine-live-${defect}-defect-`);
-        const sourcePath = join(root, "source");
-        const outputPath = join(root, "output");
-        yield* io(() => mkdir(sourcePath));
-        yield* io(() => Bun.write(join(sourcePath, "document"), "Original"));
+        const sourcePath = paths.join(root, "source");
+        const outputPath = paths.join(root, "output");
+        yield* fs.makeDirectory(sourcePath);
+        yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original");
         let fail = false;
 
         const result = yield* Effect.gen(function* () {
@@ -632,8 +641,8 @@ test("later live pass defects from scan declare publish and handle end the attem
               fail && defect === "handle"
                 ? Effect.die("handle defect")
                 : Effect.gen(function* () {
-                    const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-                    yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+                    const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+                    yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
                     return [];
                   }).pipe(Effect.uninterruptible),
           });
@@ -654,16 +663,17 @@ test("later live pass defects from scan declare publish and handle end the attem
 
 test("notify during the first pass prevents the initial stale read from being retained", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given metadata freshness and an initial pass held after reading old bytes
       const root = yield* temporaryRoot("sync-engine-live-opening-notify-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
       const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Original"));
-      yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Original");
+      yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
       let holdInitial = false;
       const activeRead = gate();
       const releaseInitial = gate();
@@ -684,13 +694,13 @@ test("notify during the first pass prevents the initial stale read from being re
             : Effect.succeed({ work: ["note.txt"], publish: Effect.void }),
         handle: (path: string) =>
           Effect.gen(function* () {
-            const bytes = yield* io(() => readFile(join(sourcePath, path), "utf8"));
+            const bytes = yield* fs.readFileString(paths.join(sourcePath, path));
             if (holdInitial) {
               holdInitial = false;
               activeRead.open();
               yield* io(() => releaseInitial.promise);
             }
-            yield* io(() => Bun.write(join(outputPath, path), bytes));
+            yield* fs.writeFileString(paths.join(outputPath, path), bytes);
             return [] as string[];
           }).pipe(Effect.uninterruptible),
       };
@@ -701,8 +711,8 @@ test("notify during the first pass prevents the initial stale read from being re
       const session = (yield* startLiveSynchronization(options).pipe(Scope.provide(scope))) as LiveHandle<string, Error>;
       yield* io(() => activeRead.promise);
       // #when an equal-stamp replacement is notified before ready settles
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Changed!"));
-      yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Changed!");
+      yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
       yield* session.notify(["note.txt"]);
       releaseInitial.open();
       yield* session.ready;
@@ -711,7 +721,7 @@ test("notify during the first pass prevents the initial stale read from being re
       yield* Scope.close(scope, Exit.void);
       yield* runInitialPass(initialOptions);
       // #then a fresh session replays the replacement instead of trusting the opening stale read
-      const awaitedValue2631 = yield* io(() => readFile(join(outputPath, "note.txt"), "utf8"));
+      const awaitedValue2631 = yield* fs.readFileString(paths.join(outputPath, "note.txt"));
       expect(awaitedValue2631).toBe("Changed!");
     }).pipe(
       Effect.ensuring(
@@ -726,16 +736,17 @@ test("notify during the first pass prevents the initial stale read from being re
 
 test("a queued request retries immediately after a recoverable opening failure", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a warm live session whose first attempt is held and then fails recoverably
       const root = yield* temporaryRoot("sync-engine-live-opening-retry-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Recovered"));
-      yield* io(() => Bun.write(join(outputPath, "reference"), "Prior"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Recovered");
+      yield* fs.writeFileString(paths.join(outputPath, "reference"), "Prior");
       let failFirst = true;
       let attempts = 0;
       const entered = gate();
@@ -758,8 +769,8 @@ test("a queued request retries immediately after a recoverable opening failure",
                 failFirst = false;
                 return yield* TestFailure.make({ message: "opening failed" });
               }
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, "reference"), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, "reference"), awaitedValue0);
               return [] as string[];
             }).pipe(Effect.uninterruptible),
         });
@@ -768,7 +779,7 @@ test("a queued request retries immediately after a recoverable opening failure",
         const admission = yield* session.requestPass();
         release.open();
         yield* session.awaitCompletion;
-        return { admission, attempts, reference: yield* io(() => readFile(join(outputPath, "reference"), "utf8")) };
+        return { admission, attempts, reference: yield* fs.readFileString(paths.join(outputPath, "reference")) };
       }).pipe(Effect.scoped);
       // #then the request admitted during the failed opening starts one more attempt, then runs as its follow-up
       expect(result).toEqual({ admission: "queued", attempts: 3, reference: "Recovered" });
@@ -785,16 +796,17 @@ test("a queued request retries immediately after a recoverable opening failure",
 
 test("a queued retry after repeated recoverable opening failures settles instead of hot looping", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a warm session whose opening work always fails
       const root = yield* temporaryRoot("sync-engine-live-opening-loop-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Broken"));
-      yield* io(() => Bun.write(join(outputPath, "reference"), "Prior"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Broken");
+      yield* fs.writeFileString(paths.join(outputPath, "reference"), "Prior");
       let attempts = 0;
       const entered = gate();
       const release = gate();
@@ -840,16 +852,17 @@ test("a queued retry after repeated recoverable opening failures settles instead
 });
 
 test("a request-triggered reopen failure does not spend an immediate second attempt", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a warm session whose first opening has already failed recoverably
       const root = yield* temporaryRoot("sync-engine-live-reopen-trigger-fail-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Still broken"));
-      yield* io(() => Bun.write(join(outputPath, "reference"), "Prior"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Still broken");
+      yield* fs.writeFileString(paths.join(outputPath, "reference"), "Prior");
       let attempts = 0;
 
       const result = yield* Effect.gen(function* () {
@@ -881,16 +894,17 @@ test("a request-triggered reopen failure does not spend an immediate second atte
 
 test("a request admitted during a failed retry attempt starts another attempt", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a recoverable opening failure followed by a retry attempt
       const root = yield* temporaryRoot("sync-engine-live-retry-arrival-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Recovered"));
-      yield* io(() => Bun.write(join(outputPath, "reference"), "Prior"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Recovered");
+      yield* fs.writeFileString(paths.join(outputPath, "reference"), "Prior");
       let attempts = 0;
       const firstEntered = gate();
       const releaseFirst = gate();
@@ -919,8 +933,8 @@ test("a request admitted during a failed retry attempt starts another attempt", 
                 yield* io(() => releaseRetry.promise);
                 return yield* TestFailure.make({ message: "retry failed" });
               }
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, "reference"), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, "reference"), awaitedValue0);
               return [] as string[];
             }).pipe(Effect.uninterruptible),
         });
@@ -938,7 +952,7 @@ test("a request admitted during a failed retry attempt starts another attempt", 
           secondAdmission,
           attempts,
           state: status.state,
-          reference: yield* io(() => readFile(join(outputPath, "reference"), "utf8")),
+          reference: yield* fs.readFileString(paths.join(outputPath, "reference")),
         };
       }).pipe(Effect.scoped);
       // #then that request starts another attempt even though the retry failed
@@ -956,15 +970,16 @@ test("a request admitted during a failed retry attempt starts another attempt", 
 
 test("reconcile ticks during a failing retry attempt do not keep completion outstanding", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a positive reconcile interval shorter than a held failing retry
       const root = yield* temporaryRoot("sync-engine-live-retry-timer-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Outage"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Outage");
       let attempts = 0;
       const firstEntered = gate();
       const releaseFirst = gate();
@@ -1038,12 +1053,13 @@ type PayloadScenario =
 function runPayloadScenario(scenario: PayloadScenario) {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
   return Effect.gen(function* () {
+    const { fs, path: paths } = yield* testPlatform;
     const root = yield* temporaryRoot(`sync-engine-payload-model-${scenario}-`);
-    const sourcePath = join(root, "source");
-    const outputPath = join(root, "output");
-    yield* io(() => mkdir(sourcePath));
-    yield* io(() => mkdir(outputPath));
-    yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Current"));
+    const sourcePath = paths.join(root, "source");
+    const outputPath = paths.join(root, "output");
+    yield* fs.makeDirectory(sourcePath);
+    yield* fs.makeDirectory(outputPath);
+    yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Current");
     const followUps: PassSnapshot[] = [];
     const entered = gate();
     const release = gate();
@@ -1062,6 +1078,7 @@ function runPayloadScenario(scenario: PayloadScenario) {
     };
 
     const result = yield* Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       const session = yield* startLiveSynchronization({
         sourcePath,
         outputPath,
@@ -1100,8 +1117,8 @@ function runPayloadScenario(scenario: PayloadScenario) {
             }
             if (scenario === "running-recoverable-defect" && attempt === 2) return yield* TestFailure.make({ message: "recoverable running defect" });
             if (shouldFail(attempt)) return yield* TestFailure.make({ message: "recoverable opening failure" });
-            const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-            yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+            const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+            yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
             return [] as string[];
           }).pipe(Effect.uninterruptible);
           return scenario === "running-recoverable-defect" ? effect.pipe(Effect.orDie) : effect;
@@ -1170,7 +1187,7 @@ test.each([
   ["during reopen -> open fail -> later open ok", "reopen-fail-later-ok", 3],
   ["while running -> recoverable defect -> retry ok", "running-recoverable-defect", 2],
 ] as const)("request payload model preserves force and hints exactly once: %s", (_label, scenario, openings) =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given a table cell that admits a forced request and a source hint at a distinct live state
       const result = yield* runPayloadScenario(scenario);
@@ -1186,15 +1203,16 @@ test.each([
 
 test.each(["force", "hint"])("a request admitted during a retry attempt preserves earlier %s payload", (mode) => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a recoverable opening whose queued retry carries force or a source hint
       const root = yield* temporaryRoot(`sync-engine-live-retry-payload-${mode}-`);
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Recovered"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Recovered");
       const firstEntered = gate();
       const releaseFirst = gate();
       cleanup.push(Effect.sync(() => releaseFirst.open()));
@@ -1228,8 +1246,8 @@ test.each(["force", "hint"])("a request admitted during a retry attempt preserve
                 yield* io(() => releaseRetry.promise);
                 return yield* TestFailure.make({ message: "retry failed" });
               }
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
               return [] as string[];
             }).pipe(Effect.uninterruptible),
         });
@@ -1259,15 +1277,16 @@ test.each(["force", "hint"])("a request admitted during a retry attempt preserve
 });
 
 test.each(["force", "hint"])("a reopen trigger preserves %s across a failed reopen and a later request", (mode) =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a failed recoverable session whose trigger attempt will fail before a later request succeeds
       const root = yield* temporaryRoot(`sync-engine-live-reopen-trigger-${mode}-`);
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Current"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Current");
       let fail = true;
       const followUps: Array<{ readonly kind: string; readonly force: boolean; readonly changedPaths: readonly string[] }> = [];
 
@@ -1286,8 +1305,8 @@ test.each(["force", "hint"])("a reopen trigger preserves %s across a failed reop
             fail
               ? Effect.fail(TestFailure.make({ message: "reopen failed" }))
               : Effect.gen(function* () {
-                  const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-                  yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+                  const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+                  yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
                   return [] as string[];
                 }).pipe(Effect.uninterruptible),
         });
@@ -1310,15 +1329,16 @@ test.each(["force", "hint"])("a reopen trigger preserves %s across a failed reop
 
 test.each(["force", "hint"])("a reopen trigger preserves %s through a failed retry chain", (mode) => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a failed recoverable session that will fail the trigger attempt and the retry attempt that follows it
       const root = yield* temporaryRoot(`sync-engine-live-retry-trigger-${mode}-`);
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Current"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Current");
       let attempts = 0;
       const followUps: Array<{ readonly kind: string; readonly force: boolean; readonly changedPaths: readonly string[] }> = [];
       const triggerEntered = gate();
@@ -1353,8 +1373,8 @@ test.each(["force", "hint"])("a reopen trigger preserves %s through a failed ret
                 yield* io(() => releaseRetry.promise);
                 return yield* TestFailure.make({ message: "retry failed" });
               }
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
               return [] as string[];
             }).pipe(Effect.uninterruptible),
         });
@@ -1387,15 +1407,16 @@ test.each(["force", "hint"])("a reopen trigger preserves %s through a failed ret
 
 test("status exposes the reopen trigger while the attempt is running", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a failed recoverable session and a held reopen attempt
       const root = yield* temporaryRoot("sync-engine-live-reopen-status-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Recovered"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Recovered");
       const entered = gate();
       const release = gate();
       cleanup.push(Effect.sync(() => release.open()));
@@ -1416,8 +1437,8 @@ test("status exposes the reopen trigger while the attempt is running", () => {
             : Effect.gen(function* () {
                 entered.open();
                 yield* io(() => release.promise);
-                const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-                yield* io(() => Bun.write(join(outputPath, "reference"), awaitedValue0));
+                const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+                yield* fs.writeFileString(paths.join(outputPath, "reference"), awaitedValue0);
                 return [] as string[];
               }).pipe(Effect.uninterruptible),
       }).pipe(Scope.provide(scope))) as LiveHandle<string, Error>;
@@ -1440,16 +1461,17 @@ test("status exposes the reopen trigger while the attempt is running", () => {
 });
 
 test("a completion waiter request after recoverable open failure starts the reopen", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a warm session whose opening fails with no queued retry
       const root = yield* temporaryRoot("sync-engine-live-inline-completion-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Recovered"));
-      yield* io(() => Bun.write(join(outputPath, "reference"), "Prior"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Recovered");
+      yield* fs.writeFileString(paths.join(outputPath, "reference"), "Prior");
       let failing = true;
 
       const result = yield* Effect.gen(function* () {
@@ -1463,8 +1485,8 @@ test("a completion waiter request after recoverable open failure starts the reop
             failing
               ? Effect.fail(TestFailure.make({ message: "opening failed" }))
               : Effect.gen(function* () {
-                  const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-                  yield* io(() => Bun.write(join(outputPath, "reference"), awaitedValue0));
+                  const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+                  yield* fs.writeFileString(paths.join(outputPath, "reference"), awaitedValue0);
                   return [] as string[];
                 }).pipe(Effect.uninterruptible),
         });
@@ -1476,7 +1498,7 @@ test("a completion waiter request after recoverable open failure starts the reop
           }),
         );
         yield* session.awaitCompletion;
-        return { admission, reference: yield* io(() => readFile(join(outputPath, "reference"), "utf8")) };
+        return { admission, reference: yield* fs.readFileString(paths.join(outputPath, "reference")) };
       }).pipe(Effect.scoped);
       // #then the request starts the reopen and runs instead of being queued forever
       expect(result).toEqual({ admission: "started", reference: "Recovered" });
@@ -1485,14 +1507,15 @@ test("a completion waiter request after recoverable open failure starts the reop
 
 test("a request stopped during async invalidation stays rejected", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given an opened session with a request paused after freshness invalidation
       const root = yield* temporaryRoot("sync-engine-live-stop-gap-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Original"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Original");
       const invalidated = gate();
       const releaseInvalidation = gate();
 
@@ -1506,8 +1529,8 @@ test("a request stopped during async invalidation stays rejected", () => {
           declare: () => Effect.succeed({ work: ["note.txt"], publish: Effect.void }),
           handle: (path: string) =>
             Effect.gen(function* () {
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
               return [] as string[];
             }).pipe(Effect.uninterruptible),
         },
@@ -1547,16 +1570,17 @@ test("a request stopped during async invalidation stays rejected", () => {
 
 test("ready waiters cannot orphan an outstanding retry completion", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a recoverable opening failure with a queued retry and an existing completion waiter
       const root = yield* temporaryRoot("sync-engine-live-ready-inline-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Recovered"));
-      yield* io(() => Bun.write(join(outputPath, "reference"), "Prior"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Recovered");
+      yield* fs.writeFileString(paths.join(outputPath, "reference"), "Prior");
       let failFirst = true;
       const entered = gate();
       const release = gate();
@@ -1577,8 +1601,8 @@ test("ready waiters cannot orphan an outstanding retry completion", () => {
               yield* io(() => release.promise);
               return yield* TestFailure.make({ message: "opening failed" });
             }
-            const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-            yield* io(() => Bun.write(join(outputPath, "reference"), awaitedValue0));
+            const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+            yield* fs.writeFileString(paths.join(outputPath, "reference"), awaitedValue0);
             return [] as string[];
           }).pipe(Effect.uninterruptible),
       }).pipe(Scope.provide(scope))) as LiveHandle<string, Error>;
@@ -1605,14 +1629,15 @@ test("ready waiters cannot orphan an outstanding retry completion", () => {
 });
 
 test("a failed post-open follow-up does not reopen without a request", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given after-initial changes that queue a follow-up which then defects
       const root = yield* temporaryRoot("sync-engine-live-no-unrequested-reopen-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Original"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original");
       let failWatcher = false;
       let initialChanged = false;
       let declarations = 0;
@@ -1631,12 +1656,12 @@ test("a failed post-open follow-up does not reopen without a request", () =>
             }),
           handle: (path: string) =>
             Effect.gen(function* () {
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, "reference"), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, "reference"), awaitedValue0);
               if (!initialChanged) {
                 initialChanged = true;
                 failWatcher = true;
-                yield* io(() => Bun.write(join(sourcePath, "document"), "Changed"));
+                yield* fs.writeFileString(paths.join(sourcePath, "document"), "Changed");
               }
               return [] as string[];
             }).pipe(Effect.uninterruptible),
@@ -1652,14 +1677,15 @@ test("a failed post-open follow-up does not reopen without a request", () =>
   ));
 
 test("a successful first publication makes later defects recoverable on a cold start", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given no prior output but recovery is configured for future attempts
       const root = yield* temporaryRoot("sync-engine-live-cold-recovery-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Original"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original");
       let defect = false;
 
       const result = yield* Effect.gen(function* () {
@@ -1671,8 +1697,8 @@ test("a successful first publication makes later defects recoverable on a cold s
           declare: () => (defect ? Effect.die("later defect") : Effect.succeed({ work: ["document"], publish: Effect.void })),
           handle: (path: string) =>
             Effect.gen(function* () {
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, "reference"), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, "reference"), awaitedValue0);
               return [];
             }).pipe(Effect.uninterruptible),
         });
@@ -1689,14 +1715,15 @@ test("a successful first publication makes later defects recoverable on a cold s
   ));
 
 test("publication before opening failure counts as usable output", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a cold start whose publication succeeds before an internal opening failure
       const root = yield* temporaryRoot("sync-engine-live-published-before-fail-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Published"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Published");
 
       const result = yield* Effect.gen(function* () {
         const session = yield* startLiveSynchronizationWithHooks(
@@ -1708,8 +1735,8 @@ test("publication before opening failure counts as usable output", () =>
             declare: () => Effect.succeed({ work: ["document"], publish: Effect.void }),
             handle: (path: string) =>
               Effect.gen(function* () {
-                const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-                yield* io(() => Bun.write(join(outputPath, "reference"), awaitedValue0));
+                const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+                yield* fs.writeFileString(paths.join(outputPath, "reference"), awaitedValue0);
                 return [] as string[];
               }).pipe(Effect.uninterruptible),
           },
@@ -1721,7 +1748,7 @@ test("publication before opening failure counts as usable output", () =>
           readyFailed: Exit.isFailure(ready),
           state: status.state,
           availability: status.availability,
-          reference: yield* io(() => readFile(join(outputPath, "reference"), "utf8")),
+          reference: yield* fs.readFileString(paths.join(outputPath, "reference")),
         };
       }).pipe(Effect.scoped);
       // #then the session is recoverable because the first publication is usable output
@@ -1730,16 +1757,17 @@ test("publication before opening failure counts as usable output", () =>
   ));
 
 test("admitting a retry keeps the last failure visible until success", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a recoverable failed opening
       const root = yield* temporaryRoot("sync-engine-live-failure-retained-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => mkdir(outputPath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Recovered"));
-      yield* io(() => Bun.write(join(outputPath, "reference"), "Prior"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.makeDirectory(outputPath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Recovered");
+      yield* fs.writeFileString(paths.join(outputPath, "reference"), "Prior");
       let releaseRetry = false;
 
       const result = yield* Effect.gen(function* () {
@@ -1752,8 +1780,8 @@ test("admitting a retry keeps the last failure visible until success", () =>
           handle: (path: string) =>
             releaseRetry
               ? Effect.gen(function* () {
-                  const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-                  yield* io(() => Bun.write(join(outputPath, "reference"), awaitedValue0));
+                  const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+                  yield* fs.writeFileString(paths.join(outputPath, "reference"), awaitedValue0);
                   return [] as string[];
                 }).pipe(Effect.uninterruptible)
               : Effect.fail(TestFailure.make({ message: "opening failed" })),
@@ -1773,17 +1801,18 @@ test("admitting a retry keeps the last failure visible until success", () =>
 
 test("fatal stop clears terminal follow-up state", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a fatal opening failure with a queued request
       const root = yield* temporaryRoot("sync-engine-live-terminal-followup-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
       const entered = gate();
       const release = gate();
       cleanup.push(Effect.sync(() => release.open()));
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Original"));
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original");
 
       const result = yield* Effect.gen(function* () {
         const session = yield* startLiveSynchronization({
@@ -1819,16 +1848,17 @@ test("fatal stop clears terminal follow-up state", () => {
 
 test("notify during the after-initial opening window invalidates the opening commit", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given metadata freshness and an internal pause in the opening window after publication
       const root = yield* temporaryRoot("sync-engine-live-after-initial-notify-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
       const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Original"));
-      yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Original");
+      yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
       let failWatcher = false;
       const watcherEntered = gate();
       cleanup.push(Effect.sync(() => watcherEntered.open()));
@@ -1846,8 +1876,8 @@ test("notify during the after-initial opening window invalidates the opening com
             : Effect.succeed({ work: ["note.txt"], publish: Effect.void }),
         handle: (path: string) =>
           Effect.gen(function* () {
-            const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-            yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+            const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+            yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
             return [] as string[];
           }).pipe(Effect.uninterruptible),
       };
@@ -1857,8 +1887,8 @@ test("notify during the after-initial opening window invalidates the opening com
       let session!: LiveHandle<string, Error>;
       session = (yield* startLiveSynchronizationWithHooks(options, {
         afterOpeningPublication: Effect.gen(function* () {
-          yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Changed!"));
-          yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+          yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Changed!");
+          yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
           failWatcher = true;
           yield* session.notify(["note.txt"]);
         }).pipe(Effect.uninterruptible, Effect.orDie),
@@ -1869,7 +1899,7 @@ test("notify during the after-initial opening window invalidates the opening com
       yield* Scope.close(scope, Exit.void);
       yield* runInitialPass(initialOptions);
       // #then a fresh session replays the replacement instead of trusting the opening commit
-      const awaitedValue2556 = yield* io(() => readFile(join(outputPath, "note.txt"), "utf8"));
+      const awaitedValue2556 = yield* fs.readFileString(paths.join(outputPath, "note.txt"));
       expect(awaitedValue2556).toBe("Changed!");
     }).pipe(
       Effect.ensuring(
@@ -1884,12 +1914,13 @@ test("notify during the after-initial opening window invalidates the opening com
 
 test("a delayed watcher invalidation retargets a replacement opening before restart", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a retained equal-metadata record, a paused watcher admission, and a recoverable replacement opening
       const root = yield* temporaryRoot("sync-engine-live-retarget-invalidation-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
       const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
       const firstOpening = gate();
       const releaseFirstOpening = gate();
@@ -1913,16 +1944,16 @@ test("a delayed watcher invalidation retargets a replacement opening before rest
             : Effect.succeed({ work: ["note.txt"], publish: Effect.void }),
         handle: (path: string) =>
           Effect.gen(function* () {
-            const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-            yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+            const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+            yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
             return [] as string[];
           }).pipe(Effect.uninterruptible),
       };
       const initialOptions = { ...options, declare: () => Effect.succeed({ work: ["note.txt"], publish: Effect.void }) };
 
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Original"));
-      yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Original");
+      yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
       yield* runInitialPass(initialOptions);
       const scope = yield* Scope.make();
       const session = (yield* startLiveSynchronizationWithHooks(
@@ -1952,8 +1983,8 @@ test("a delayed watcher invalidation retargets a replacement opening before rest
       const followUp = yield* session.requestPass();
       releaseFirstOpening.open();
       yield* io(() => secondOpening.promise);
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Changed!"));
-      yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Changed!");
+      yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
       releaseAdmission.open();
       const watcherAdmission = yield* Fiber.join(watcher);
       releaseSecondOpening.open();
@@ -1965,7 +1996,7 @@ test("a delayed watcher invalidation retargets a replacement opening before rest
         followUp,
         watcherAdmission,
         completionFailed: Exit.isFailure(completion),
-        output: yield* io(() => readFile(join(outputPath, "note.txt"), "utf8")),
+        output: yield* fs.readFileString(paths.join(outputPath, "note.txt")),
       };
       // #then restart reprocesses the equal-metadata replacement instead of trusting B's stale retained record
       expect(result).toEqual({ followUp: "queued", watcherAdmission: "queued", completionFailed: true, output: "Changed!" });
@@ -1982,16 +2013,17 @@ test("a delayed watcher invalidation retargets a replacement opening before rest
 
 test("notify during active work prevents the active stale read from being retained", () => {
   const cleanup: Array<Effect.Effect<unknown, never, never>> = [];
-  return Effect.runPromise(
+  return runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given retained metadata freshness and a force pass held after reading the old source
       const root = yield* temporaryRoot("sync-engine-live-active-notify-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
       const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Original"));
-      yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Original");
+      yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
       const options = {
         sourcePath,
         outputPath,
@@ -2005,13 +2037,13 @@ test("notify during active work prevents the active stale read from being retain
             : Effect.succeed({ work: ["note.txt"], publish: Effect.void }),
         handle: (path: string) =>
           Effect.gen(function* () {
-            const bytes = yield* io(() => readFile(join(sourcePath, path), "utf8"));
+            const bytes = yield* fs.readFileString(paths.join(sourcePath, path));
             if (holdActive) {
               holdActive = false;
               activeRead.open();
               yield* io(() => releaseActive.promise);
             }
-            yield* io(() => Bun.write(join(outputPath, path), bytes));
+            yield* fs.writeFileString(paths.join(outputPath, path), bytes);
             return [] as string[];
           }).pipe(Effect.uninterruptible),
       };
@@ -2032,8 +2064,8 @@ test("notify during active work prevents the active stale read from being retain
       yield* session.requestPass({ force: true });
       yield* io(() => activeRead.promise);
       // #when an equal-stamp replacement is notified while the stale read is active
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Changed!"));
-      yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Changed!");
+      yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
       yield* session.notify(["note.txt"]);
       releaseActive.open();
       yield* io(() => watcherEntered.promise);
@@ -2041,7 +2073,7 @@ test("notify during active work prevents the active stale read from being retain
       yield* Scope.close(scope, Exit.void);
       yield* runInitialPass(initialOptions);
       // #then a fresh session replays the replacement instead of trusting the active read's stale record
-      const awaitedValue2666 = yield* io(() => readFile(join(outputPath, "note.txt"), "utf8"));
+      const awaitedValue2666 = yield* fs.readFileString(paths.join(outputPath, "note.txt"));
       expect(awaitedValue2666).toBe("Changed!");
     }).pipe(
       Effect.ensuring(
@@ -2055,12 +2087,13 @@ test("notify during active work prevents the active stale read from being retain
 });
 
 test("fatal first-pass failure rejects later admission instead of starting unreachable work", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { path: paths } = yield* testPlatform;
       // #given a live handle whose first pass cannot recover
       const root = yield* temporaryRoot("sync-engine-live-fatal-open-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
 
       const result = yield* Effect.gen(function* () {
         const session = yield* startLiveSynchronization({
@@ -2082,12 +2115,13 @@ test("fatal first-pass failure rejects later admission instead of starting unrea
   ));
 
 test("fatal first-pass completion waiters resume with terminal admission already closed", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { path: paths } = yield* testPlatform;
       // #given a live handle whose unrecoverable first pass is awaited through awaitCompletion
       const root = yield* temporaryRoot("sync-engine-live-fatal-waiter-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
 
       const result = yield* Effect.gen(function* () {
         const session = yield* startLiveSynchronization({
@@ -2108,15 +2142,16 @@ test("fatal first-pass completion waiters resume with terminal admission already
   ));
 
 test("adding a child file does not invalidate unchanged sibling files through the parent directory", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given retained sibling files under the same directory
       const root = yield* temporaryRoot("sync-engine-live-directory-add-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(join(sourcePath, "book"), { recursive: true }));
-      yield* io(() => Bun.write(join(sourcePath, "book", "one.txt"), "One"));
-      yield* io(() => Bun.write(join(sourcePath, "book", "two.txt"), "Two"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(paths.join(sourcePath, "book"), { recursive: true });
+      yield* fs.writeFileString(paths.join(sourcePath, "book", "one.txt"), "One");
+      yield* fs.writeFileString(paths.join(sourcePath, "book", "two.txt"), "Two");
 
       const result = yield* Effect.gen(function* () {
         const handled: string[] = [];
@@ -2135,15 +2170,15 @@ test("adding a child file does not invalidate unchanged sibling files through th
           handle: (path: string) =>
             Effect.gen(function* () {
               handled.push(path);
-              yield* io(() => mkdir(join(outputPath, "book"), { recursive: true }));
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+              yield* fs.makeDirectory(paths.join(outputPath, "book"), { recursive: true });
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
               return [];
             }).pipe(Effect.uninterruptible),
         });
         handled.length = 0;
         // #when one child is added and the parent directory mtime changes
-        yield* io(() => Bun.write(join(sourcePath, "book", "three.txt"), "Three"));
+        yield* fs.writeFileString(paths.join(sourcePath, "book", "three.txt"), "Three");
         yield* session.requestPass();
         yield* session.awaitCompletion;
         return handled;
@@ -2154,18 +2189,19 @@ test("adding a child file does not invalidate unchanged sibling files through th
   ));
 
 test("directory removal and kind changes keep prefix invalidation", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given retained records under a directory and at a path that will change kind
       const root = yield* temporaryRoot("sync-engine-live-directory-kind-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
       const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
-      yield* io(() => mkdir(join(sourcePath, "gone"), { recursive: true }));
-      yield* io(() => Bun.write(join(sourcePath, "gone", "one.txt"), "Gone one"));
-      yield* io(() => Bun.write(join(sourcePath, "flip"), "File first"));
-      yield* io(() => utimes(join(sourcePath, "gone", "one.txt"), stamp, stamp));
-      yield* io(() => utimes(join(sourcePath, "flip"), stamp, stamp));
+      yield* fs.makeDirectory(paths.join(sourcePath, "gone"), { recursive: true });
+      yield* fs.writeFileString(paths.join(sourcePath, "gone", "one.txt"), "Gone one");
+      yield* fs.writeFileString(paths.join(sourcePath, "flip"), "File first");
+      yield* fs.utimes(paths.join(sourcePath, "gone", "one.txt"), stamp, stamp);
+      yield* fs.utimes(paths.join(sourcePath, "flip"), stamp, stamp);
 
       const result = yield* Effect.gen(function* () {
         const handled: string[] = [];
@@ -2195,37 +2231,37 @@ test("directory removal and kind changes keep prefix invalidation", () =>
           handle: (path: string) =>
             Effect.gen(function* () {
               handled.push(path);
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, `out-${Str.replaceAll("/", "__")(path)}`), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, `out-${Str.replaceAll("/", "__")(path)}`), awaitedValue0);
               return [];
             }).pipe(Effect.uninterruptible),
         });
 
         handled.length = 0;
         // #when a directory is removed, then recreated with equal child metadata
-        yield* io(() => rm(join(sourcePath, "gone"), { recursive: true }));
+        yield* fs.remove(paths.join(sourcePath, "gone"), { recursive: true });
         yield* session.requestPass();
         yield* session.awaitCompletion;
         const removalHints = requests.at(-1) ?? [];
-        yield* io(() => mkdir(join(sourcePath, "gone")));
-        yield* io(() => Bun.write(join(sourcePath, "gone", "one.txt"), "Gone one"));
-        yield* io(() => utimes(join(sourcePath, "gone", "one.txt"), stamp, stamp));
+        yield* fs.makeDirectory(paths.join(sourcePath, "gone"));
+        yield* fs.writeFileString(paths.join(sourcePath, "gone", "one.txt"), "Gone one");
+        yield* fs.utimes(paths.join(sourcePath, "gone", "one.txt"), stamp, stamp);
         yield* session.requestPass();
         yield* session.awaitCompletion;
         const afterRemoval = [...handled];
 
         handled.length = 0;
         // #and a file path changes to a directory and back to the same file metadata
-        const old = yield* io(() => stat(join(sourcePath, "flip")));
-        yield* io(() => rm(join(sourcePath, "flip")));
-        yield* io(() => mkdir(join(sourcePath, "flip")));
-        yield* io(() => Bun.write(join(sourcePath, "flip", "child.txt"), "Child"));
+        const old = yield* fs.stat(paths.join(sourcePath, "flip"));
+        yield* fs.remove(paths.join(sourcePath, "flip"));
+        yield* fs.makeDirectory(paths.join(sourcePath, "flip"));
+        yield* fs.writeFileString(paths.join(sourcePath, "flip", "child.txt"), "Child");
         yield* session.requestPass();
         yield* session.awaitCompletion;
         const fileToDirectoryHints = requests.at(-1) ?? [];
-        yield* io(() => rm(join(sourcePath, "flip"), { recursive: true }));
-        yield* io(() => Bun.write(join(sourcePath, "flip"), "File first"));
-        yield* io(() => utimes(join(sourcePath, "flip"), old.atime, old.mtime));
+        yield* fs.remove(paths.join(sourcePath, "flip"), { recursive: true });
+        yield* fs.writeFileString(paths.join(sourcePath, "flip"), "File first");
+        yield* fs.utimes(paths.join(sourcePath, "flip"), Option.getOrThrow(old.atime), Option.getOrThrow(old.mtime));
         yield* session.requestPass();
         yield* session.awaitCompletion;
         return { afterRemoval, afterKindChange: [...handled], removalHints, fileToDirectoryHints };
@@ -2241,16 +2277,17 @@ test("directory removal and kind changes keep prefix invalidation", () =>
   ));
 
 test("watcher hints survive a failed pass that stops before freshness invalidation", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a retained metadata result and a replacement with equal metadata
       const root = yield* temporaryRoot("sync-engine-live-hint-carry-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
       const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Original"));
-      yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Original");
+      yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
       let failDeclare = false;
 
       const result = yield* Effect.gen(function* () {
@@ -2264,14 +2301,14 @@ test("watcher hints survive a failed pass that stops before freshness invalidati
               : Effect.succeed({ work: request.changedPaths.includes("note.txt") ? ["note.txt"] : [], publish: Effect.void }),
           handle: (path: string) =>
             Effect.gen(function* () {
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
               return [];
             }).pipe(Effect.uninterruptible),
         });
         yield* Effect.gen(function* () {
-          yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Changed!"));
-          yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+          yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Changed!");
+          yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
         }).pipe(Effect.uninterruptible);
         failDeclare = true;
         // #when the hinted pass fails before it can invalidate freshness, then a plain retry runs
@@ -2280,7 +2317,7 @@ test("watcher hints survive a failed pass that stops before freshness invalidati
         failDeclare = false;
         yield* session.requestPass();
         yield* session.awaitCompletion;
-        return { failed: Exit.isFailure(failed), text: yield* io(() => readFile(join(outputPath, "note.txt"), "utf8")) };
+        return { failed: Exit.isFailure(failed), text: yield* fs.readFileString(paths.join(outputPath, "note.txt")) };
       }).pipe(Effect.scoped);
       // #then the retry still uses the carried watcher hint and rebuilds the equal-stamp result
       expect(result).toEqual({ failed: true, text: "Changed!" });
@@ -2291,13 +2328,14 @@ type ClosingWindow = "before attempt close" | "after attempt close";
 
 function runClosingWindowScenario(window: ClosingWindow, retry: "succeeds" | "fails after publication") {
   return Effect.gen(function* () {
+    const { fs, path: paths } = yield* testPlatform;
     const root = yield* temporaryRoot("sync-engine-live-closing-window-");
-    const sourcePath = join(root, "source");
-    const outputPath = join(root, "output");
+    const sourcePath = paths.join(root, "source");
+    const outputPath = paths.join(root, "output");
     const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
-    yield* io(() => mkdir(sourcePath));
-    yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Original"));
-    yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+    yield* fs.makeDirectory(sourcePath);
+    yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Original");
+    yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
     const followUps: PassSnapshot[] = [];
     let dieOnTrigger = false;
     let failRetryAfterPublication = false;
@@ -2325,8 +2363,8 @@ function runClosingWindowScenario(window: ClosingWindow, retry: "succeeds" | "fa
               }).pipe(Effect.andThen(Effect.die("recoverable running defect")))
             : Effect.succeed([] as string[])
           : Effect.gen(function* () {
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
               return [] as string[];
             }).pipe(Effect.uninterruptible),
     };
@@ -2341,8 +2379,8 @@ function runClosingWindowScenario(window: ClosingWindow, retry: "succeeds" | "fa
         ? Effect.void
         : Effect.gen(function* () {
             windowUsed = true;
-            yield* io(() => Bun.write(join(sourcePath, "note.txt"), "Changed!"));
-            yield* io(() => utimes(join(sourcePath, "note.txt"), stamp, stamp));
+            yield* fs.writeFileString(paths.join(sourcePath, "note.txt"), "Changed!");
+            yield* fs.utimes(paths.join(sourcePath, "note.txt"), stamp, stamp);
             if (retry === "fails after publication") failRetryAfterPublication = true;
             const awaitedValue288 = yield* session.notify(["note.txt"]);
             admissions.push(awaitedValue288);
@@ -2360,7 +2398,7 @@ function runClosingWindowScenario(window: ClosingWindow, retry: "succeeds" | "fa
     yield* session.requestPass();
     const completion = yield* Effect.exit(session.awaitCompletion);
     const status = yield* session.status;
-    const published = yield* io(() => readFile(join(outputPath, "note.txt"), "utf8"));
+    const published = yield* fs.readFileString(paths.join(outputPath, "note.txt"));
     yield* Scope.close(scope, Exit.void);
     // A fresh session trusts only retained freshness, so it shows whether the window's requests reached it.
     yield* runInitialPass({ ...options, declare: () => Effect.succeed({ work: ["note.txt"], publish: Effect.void }) });
@@ -2372,7 +2410,7 @@ function runClosingWindowScenario(window: ClosingWindow, retry: "succeeds" | "fa
       followUp: status.followUp,
       published,
       payloadBearing,
-      restarted: yield* io(() => readFile(join(outputPath, "note.txt"), "utf8")),
+      restarted: yield* fs.readFileString(paths.join(outputPath, "note.txt")),
     };
   }).pipe(Effect.scoped);
 }
@@ -2380,7 +2418,7 @@ function runClosingWindowScenario(window: ClosingWindow, retry: "succeeds" | "fa
 test.each(["before attempt close", "after attempt close"] as const)(
   "requests in the closing window of a recoverable running failure reach the retry once: %s",
   (window) =>
-    Effect.runPromise(
+    runWithTestPlatform(
       Effect.gen(function* () {
         // #given an opened recoverable session whose follow-up pass dies, and a retry that succeeds
         const result = yield* runClosingWindowScenario(window, "succeeds");
@@ -2401,7 +2439,7 @@ test.each(["before attempt close", "after attempt close"] as const)(
 test.each(["before attempt close", "after attempt close"] as const)(
   "requests in the closing window of a recoverable running failure reach freshness when the retry fails: %s",
   (window) =>
-    Effect.runPromise(
+    runWithTestPlatform(
       Effect.gen(function* () {
         // #given an opened recoverable session whose follow-up pass dies, and a retry that fails after its publication
         const result = yield* runClosingWindowScenario(window, "fails after publication");
@@ -2420,14 +2458,15 @@ test.each(["before attempt close", "after attempt close"] as const)(
 );
 
 test("a fatal first pass fails ready only after the output lease is released", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a cold session without recovery whose first pass fails, with the attempt close observed
       const root = yield* temporaryRoot("sync-engine-live-fatal-lease-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Original"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original");
       const order: string[] = [];
 
       const result = yield* Effect.gen(function* () {
@@ -2467,14 +2506,15 @@ test("a fatal first pass fails ready only after the output lease is released", (
   ));
 
 test("scoped resources of a later pass are released when its failed attempt closes", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a recoverable session whose later declaration acquires a scoped resource and whose publication dies
       const root = yield* temporaryRoot("sync-engine-live-pass-scope-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Original"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original");
       const resource = { acquired: 0, released: 0 };
 
       const result = yield* Effect.gen(function* () {
@@ -2497,8 +2537,8 @@ test("scoped resources of a later pass are released when its failed attempt clos
                 ).pipe(Effect.as({ work: ["document"], publish: Effect.die("publication defect") })),
           handle: (path: string) =>
             Effect.gen(function* () {
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
               return [] as string[];
             }).pipe(Effect.uninterruptible),
         });
@@ -2513,14 +2553,15 @@ test("scoped resources of a later pass are released when its failed attempt clos
   ));
 
 test("a later pass's resources are released only after the scheduler stopped the handlers still using them", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given two workers: one handler of a later pass is still running when the other dies
       const root = yield* temporaryRoot("sync-engine-live-pass-order-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Original"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original");
       const order: string[] = [];
       const running = gate();
 
@@ -2551,8 +2592,8 @@ test("a later pass's resources are released only after the scheduler stopped the
               );
             if (work === "dies") return Effect.promise(() => running.promise).pipe(Effect.andThen(Effect.die("handler defect")));
             return Effect.gen(function* () {
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, work), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, work), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, work));
+              yield* fs.writeFileString(paths.join(outputPath, work), awaitedValue0);
               return [] as string[];
             }).pipe(Effect.uninterruptible);
           },
@@ -2571,13 +2612,14 @@ test.each([
   ["defect", () => Effect.die("handler defect")],
   ["self-interruption", () => Effect.interrupt],
 ] as const)("a later pass with null work releases resources only after a handler stops when another worker ends by %s", (_ending, endWorker) =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given two workers: a null handler is still running when the other worker ends the attempt
       const root = yield* temporaryRoot("sync-engine-live-null-pass-order-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
       const order: string[] = [];
       const running = gate();
 
@@ -2621,14 +2663,15 @@ test.each([
 );
 
 test("a successful later pass releases its scoped resources when it ends", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a healthy session whose later declarations each acquire a scoped resource
       const root = yield* temporaryRoot("sync-engine-live-pass-release-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Original"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original");
       const resource = { acquired: 0, released: 0 };
 
       const result = yield* Effect.gen(function* () {
@@ -2650,8 +2693,8 @@ test("a successful later pass releases its scoped resources when it ends", () =>
                 ).pipe(Effect.as({ work: ["document"], publish: Effect.void })),
           handle: (path: string) =>
             Effect.gen(function* () {
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
               return [] as string[];
             }).pipe(Effect.uninterruptible),
         });
@@ -2668,14 +2711,15 @@ test("a successful later pass releases its scoped resources when it ends", () =>
   ));
 
 test("a failed traversal after the initial pass fails the opening although it published", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
+      const { fs, path: paths } = yield* testPlatform;
       // #given a session without recovery whose source root vanishes right after the initial publication
       const root = yield* temporaryRoot("sync-engine-live-opening-traversal-");
-      const sourcePath = join(root, "source");
-      const outputPath = join(root, "output");
-      yield* io(() => mkdir(sourcePath));
-      yield* io(() => Bun.write(join(sourcePath, "document"), "Original"));
+      const sourcePath = paths.join(root, "source");
+      const outputPath = paths.join(root, "output");
+      yield* fs.makeDirectory(sourcePath);
+      yield* fs.writeFileString(paths.join(sourcePath, "document"), "Original");
 
       const scope = yield* Scope.make();
       const session = (yield* startLiveSynchronizationWithHooks(
@@ -2686,19 +2730,19 @@ test("a failed traversal after the initial pass fails the opening although it pu
           declare: () => Effect.succeed({ work: ["document"], publish: Effect.void }),
           handle: (path: string) =>
             Effect.gen(function* () {
-              const awaitedValue0 = yield* io(() => readFile(join(sourcePath, path), "utf8"));
-              yield* io(() => Bun.write(join(outputPath, path), awaitedValue0));
+              const awaitedValue0 = yield* fs.readFileString(paths.join(sourcePath, path));
+              yield* fs.writeFileString(paths.join(outputPath, path), awaitedValue0);
               return [] as string[];
             }).pipe(Effect.uninterruptible),
         },
         {
-          afterOpeningPublication: io(() => rename(sourcePath, join(root, "parked"))).pipe(Effect.orDie),
+          afterOpeningPublication: fs.rename(sourcePath, paths.join(root, "parked")).pipe(Effect.orDie),
         },
       ).pipe(Scope.provide(scope))) as LiveHandle<string, Error>;
       // #when the opening's trailing traversal fails
       const ready = yield* Effect.exit(session.ready);
       const state = (yield* session.status).state;
-      const published = yield* io(() => readFile(join(outputPath, "document"), "utf8"));
+      const published = yield* fs.readFileString(paths.join(outputPath, "document"));
       yield* Scope.close(scope, Exit.void);
       // #then the opening fails with the traversal error and the session stops, as the README states
       expect({ ready: Exit.isFailure(ready) ? Cause.squash(ready.cause) : "succeeded", state, published }).toEqual({
