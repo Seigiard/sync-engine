@@ -21,7 +21,7 @@
     "format": "oxfmt src test scripts",
     "format:check": "oxfmt --check src test scripts",
     "typecheck": "tsc --noEmit",
-    "fallow": "fallow dead-code && fallow dupes && fallow architecture",
+    "fallow": "fallow dead-code && fallow dupes && fallow architecture && fallow health --complexity",
     "test": "bun test",
     "test:pure": "SYNC_ENGINE_PURE=1 bun test test/live-machine.test.ts",
     "verify:pack": "bun scripts/verify-pack.ts",

@@ -18,7 +18,7 @@ docker compose -f docker-compose.test.yml run --rm engine-test bun test test/wor
 docker compose -f docker-compose.test.yml run --rm engine-test bun test test/live.test.ts -t "<name>"
 ```
 
-Compose bind-mounts `src`, `test`, `scripts`, `tsconfig.json`, `bunfig.toml`, `.fallowrc.json`, `fallow-baseline.json` and `.oxfmtrc.json`; pass `--build` after a change to `package.json` or `bun.lock`.
+Compose bind-mounts `src`, `test`, `scripts`, `tsconfig.json`, `bunfig.toml`, `.fallowrc.json`, `fallow-baseline.json`, `fallow-health-baseline.json` and `.oxfmtrc.json`; pass `--build` after a change to `package.json` or `bun.lock`.
 
 Host-safe, after `bun install`: `bun run lint`, `bun run format` (oxfmt writes in place), `bun run typecheck`, `bun run fallow`, `mise run check:repo`. The model check is the one test free of `flock`, and the calibration baseline runs it on the host: `bun scripts/calibrate-live-model.ts --only none`.
 
@@ -34,7 +34,7 @@ Before changing publication or releasing a version, read `docs/releases.md` for 
 ### Exceptions and generated files
 
 - Lint rules stay on. An exception covers one path and one rule, states its reason beside it, and needs a human decision. Existing ones: MD013 in `.rumdl.toml`, DL3018 in `Dockerfile`.
-- `fallow-baseline.json` lists dead-code findings that predate fallow; new findings fail the build. Regenerate it with `bunx fallow dead-code --no-baseline --save-baseline fallow-baseline.json` only to shrink it; growing it needs a human decision.
+- `fallow-baseline.json` (dead code) and `fallow-health-baseline.json` (function complexity, counted per file) list findings that predate fallow; new findings fail the build. Regenerate them with `bunx fallow dead-code --no-baseline --save-baseline fallow-baseline.json` and `bunx fallow health --complexity --no-baseline --save-baseline fallow-health-baseline.json` only to shrink them; growing them needs a human decision.
 - `bun.lock` changes only through `bun install` or `bun add`.
 
 ## Architecture
