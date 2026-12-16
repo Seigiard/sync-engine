@@ -16,15 +16,19 @@ test("a child symlink exposes unsupported-path while retaining legacy observatio
   await symlink(join(root, "target"), childPath);
   try {
     // #when the public observer reads the unsupported child
-    const failure = await Effect.runPromise(observeSourcePath(sourcePath, "child").pipe(Effect.match({
-      onFailure: (failure) => ({
-        reason: (failure as { readonly reason?: "unsupported-path" }).reason,
-        path: failure.path,
-        cause: failure.cause instanceof Error ? { name: failure.cause.name, message: failure.cause.message } : failure.cause,
-        message: failure.message,
-      }),
-      onSuccess: () => undefined,
-    })));
+    const failure = await Effect.runPromise(
+      observeSourcePath(sourcePath, "child").pipe(
+        Effect.match({
+          onFailure: (failure) => ({
+            reason: (failure as { readonly reason?: "unsupported-path" }).reason,
+            path: failure.path,
+            cause: failure.cause instanceof Error ? { name: failure.cause.name, message: failure.cause.message } : failure.cause,
+            message: failure.message,
+          }),
+          onSuccess: () => undefined,
+        }),
+      ),
+    );
     // #then consumers receive a stable classification without losing legacy fields
     expect(failure).toEqual({
       reason: "unsupported-path",
@@ -55,9 +59,17 @@ test("an unavailable source root retains declared output", async () => {
   };
   try {
     // #when cleanup cannot establish source-root authority
-    const cleanup = await Effect.runPromiseExit(removeAssociatedOutputs({
-      sourcePath, outputPath, sourceRelativePath: "gone", outputs: ["gone"],
-    }, fault));
+    const cleanup = await Effect.runPromiseExit(
+      removeAssociatedOutputs(
+        {
+          sourcePath,
+          outputPath,
+          sourceRelativePath: "gone",
+          outputs: ["gone"],
+        },
+        fault,
+      ),
+    );
     // #then failure leaves the declared output intact
     expect({
       failed: Exit.isFailure(cleanup),
@@ -88,9 +100,17 @@ test("an incomplete parent read retains declared output", async () => {
   };
   try {
     // #when the parent listing contradicts the failed child stat
-    const cleanup = await Effect.runPromiseExit(removeAssociatedOutputs({
-      sourcePath, outputPath, sourceRelativePath: "folder/book", outputs: ["folder/book"],
-    }, fault));
+    const cleanup = await Effect.runPromiseExit(
+      removeAssociatedOutputs(
+        {
+          sourcePath,
+          outputPath,
+          sourceRelativePath: "folder/book",
+          outputs: ["folder/book"],
+        },
+        fault,
+      ),
+    );
     // #then absence is not confirmed and cleanup preserves output
     expect({
       failed: Exit.isFailure(cleanup),
@@ -109,19 +129,44 @@ test("an incomplete source observation retains results but confirmed removal per
   await mkdir(join(sourcePath, "folder"), { recursive: true });
   await mkdir(join(outputPath, "folder"), { recursive: true });
   await Bun.write(join(outputPath, "folder", "result"), "Previous result");
-  const fault = { lstat, readdir: async (_path: string): Promise<string[]> => { throw Object.assign(new Error("Unreadable folder"), { code: "EACCES" }); } };
+  const fault = {
+    lstat,
+    readdir: async (_path: string): Promise<string[]> => {
+      throw Object.assign(new Error("Unreadable folder"), { code: "EACCES" });
+    },
+  };
   try {
     // #when a read fails and cleanup later receives independently confirmed absence
     const failedRead = await Effect.runPromiseExit(readSourceDirectory(sourcePath, "folder", fault));
     const stale = await Effect.runPromise(removeAssociatedOutputs({ sourcePath, outputPath, sourceRelativePath: "folder", outputs: ["folder"] }));
     const retained = await readFile(join(outputPath, "folder", "result"), "utf8");
     await rm(join(sourcePath, "folder"), { recursive: true });
-    const uncertain = await Effect.runPromiseExit(removeAssociatedOutputs({ sourcePath, outputPath, sourceRelativePath: "folder", outputs: ["folder"] }, fault));
+    const uncertain = await Effect.runPromiseExit(
+      removeAssociatedOutputs({ sourcePath, outputPath, sourceRelativePath: "folder", outputs: ["folder"] }, fault),
+    );
     const stillRetained = await readFile(join(outputPath, "folder", "result"), "utf8");
     const absent = await Effect.runPromise(observeSourcePath(sourcePath, "folder"));
     const removed = await Effect.runPromise(removeAssociatedOutputs({ sourcePath, outputPath, sourceRelativePath: "folder", outputs: ["folder"] }));
     // #then only a successful observation authorizes deletion
-    expect({ failedRead: Exit.isFailure(failedRead), stale, retained, uncertain: Exit.isFailure(uncertain), stillRetained, absent: absent.state, removed, exists: await Bun.file(join(outputPath, "folder", "result")).exists() }).toEqual({ failedRead: true, stale: false, retained: "Previous result", uncertain: true, stillRetained: "Previous result", absent: "absent", removed: true, exists: false });
+    expect({
+      failedRead: Exit.isFailure(failedRead),
+      stale,
+      retained,
+      uncertain: Exit.isFailure(uncertain),
+      stillRetained,
+      absent: absent.state,
+      removed,
+      exists: await Bun.file(join(outputPath, "folder", "result")).exists(),
+    }).toEqual({
+      failedRead: true,
+      stale: false,
+      retained: "Previous result",
+      uncertain: true,
+      stillRetained: "Previous result",
+      absent: "absent",
+      removed: true,
+      exists: false,
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -141,7 +186,11 @@ test("a regular file ancestor confirms descendant absence for associated cleanup
     const observation = await Effect.runPromise(observeSourcePath(sourcePath, "folder/book"));
     const removed = await Effect.runPromise(removeAssociatedOutputs({ sourcePath, outputPath, sourceRelativePath: "folder/book", outputs: ["folder/book"] }));
     // #then the descendant is confirmed absent and stale output can be removed
-    expect({ state: observation.state, removed, exists: await Bun.file(join(outputPath, "folder", "book")).exists() }).toEqual({ state: "absent", removed: true, exists: false });
+    expect({ state: observation.state, removed, exists: await Bun.file(join(outputPath, "folder", "book")).exists() }).toEqual({
+      state: "absent",
+      removed: true,
+      exists: false,
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -163,11 +212,23 @@ test("cleanup rejects traversal, root removal and symlink ancestors without touc
     const failures = [];
     for (const outputs of [["../user"], [""], ["alias/keep"], [join(root, "user")]]) {
       const cleanup = await Effect.runPromiseExit(removeAssociatedOutputs({ sourcePath, outputPath, sourceRelativePath: "gone", outputs }));
-      failures.push(Exit.isFailure(cleanup) ? cleanup.cause.reasons.map((reason) => reason._tag === "Fail" ? reason.error._tag : reason._tag) : []);
+      failures.push(Exit.isFailure(cleanup) ? cleanup.cause.reasons.map((reason) => (reason._tag === "Fail" ? reason.error._tag : reason._tag)) : []);
     }
-    const missingRoot = await Effect.runPromiseExit(removeAssociatedOutputs({ sourcePath: join(root, "missing"), outputPath, sourceRelativePath: "gone", outputs: ["keep"] }));
+    const missingRoot = await Effect.runPromiseExit(
+      removeAssociatedOutputs({ sourcePath: join(root, "missing"), outputPath, sourceRelativePath: "gone", outputs: ["keep"] }),
+    );
     // #then neither incomplete authority nor unsafe declarations remove useful files
-    expect({ failures, missingRoot: Exit.isFailure(missingRoot), user: await readFile(join(root, "user", "keep"), "utf8"), unrelated: await readFile(join(outputPath, "keep"), "utf8") }).toEqual({ failures: [["OutputCleanupFailed"], ["OutputCleanupFailed"], ["OutputCleanupFailed"], ["OutputCleanupFailed"]], missingRoot: true, user: "User data", unrelated: "Unrelated output" });
+    expect({
+      failures,
+      missingRoot: Exit.isFailure(missingRoot),
+      user: await readFile(join(root, "user", "keep"), "utf8"),
+      unrelated: await readFile(join(outputPath, "keep"), "utf8"),
+    }).toEqual({
+      failures: [["OutputCleanupFailed"], ["OutputCleanupFailed"], ["OutputCleanupFailed"], ["OutputCleanupFailed"]],
+      missingRoot: true,
+      user: "User data",
+      unrelated: "Unrelated output",
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -181,14 +242,24 @@ test("a supported source directory can project to the old lease filename", async
   await mkdir(join(sourcePath, ".sync-engine.lock"), { recursive: true });
   try {
     // #when the public engine retains output ownership during domain publication
-    await Effect.runPromise(Effect.scoped(openSynchronization({
-      sourcePath, outputPath,
-      declare: () => Effect.succeed({ work: [".sync-engine.lock"], publish: Effect.void }),
-      handle: (path: string) => Effect.tryPromise({
-        try: async () => { await mkdir(join(outputPath, path)); await Bun.write(join(outputPath, path, "result"), "Projected result"); return []; },
-        catch: (cause) => new Error(String(cause)),
-      }).pipe(Effect.uninterruptible),
-    })));
+    await Effect.runPromise(
+      Effect.scoped(
+        openSynchronization({
+          sourcePath,
+          outputPath,
+          declare: () => Effect.succeed({ work: [".sync-engine.lock"], publish: Effect.void }),
+          handle: (path: string) =>
+            Effect.tryPromise({
+              try: async () => {
+                await mkdir(join(outputPath, path));
+                await Bun.write(join(outputPath, path, "result"), "Projected result");
+                return [];
+              },
+              catch: (cause) => new Error(String(cause)),
+            }).pipe(Effect.uninterruptible),
+        }),
+      ),
+    );
     // #then application output and engine bookkeeping have distinct locations
     expect(await readFile(join(outputPath, ".sync-engine.lock", "result"), "utf8")).toBe("Projected result");
   } finally {
@@ -210,9 +281,15 @@ test("explicit in-output bookkeeping shares canonical aliases and is excluded fr
   try {
     // #when an alias selects the state and cleanup attempts to remove its namespace
     const canonical = await Effect.runPromise(engineStatePath(alias, join(alias, ".sync-engine")));
-    const cleanup = await Effect.runPromiseExit(removeAssociatedOutputs({ sourcePath, outputPath, statePath, sourceRelativePath: "gone", outputs: [".sync-engine"] }));
+    const cleanup = await Effect.runPromiseExit(
+      removeAssociatedOutputs({ sourcePath, outputPath, statePath, sourceRelativePath: "gone", outputs: [".sync-engine"] }),
+    );
     // #then configuration preserves canonical identity and protects the state itself
-    expect({ canonical, rejected: Exit.isFailure(cleanup), saved: await readFile(join(statePath, "saved"), "utf8") }).toEqual({ canonical: statePath, rejected: true, saved: "Persistent engine state" });
+    expect({ canonical, rejected: Exit.isFailure(cleanup), saved: await readFile(join(statePath, "saved"), "utf8") }).toEqual({
+      canonical: statePath,
+      rejected: true,
+      saved: "Persistent engine state",
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -244,17 +321,23 @@ test("session-bound cleanup validates every projection before removing any decla
   const rejected: boolean[] = [];
   try {
     // #when a handler requests bound cleanup for each unsafe complete declaration
-    await Effect.runPromise(Effect.scoped(openSynchronization({
-      sourcePath, outputPath, statePath,
-      declare: () => Effect.succeed({ work: ["cleanup"], publish: Effect.void }),
-      handle: (_work: string, cleanup?: BoundCleanup) => Effect.forEach(
-        declarations,
-        (outputs) => (cleanup?.(outputs) ?? Effect.succeed(false)).pipe(Effect.exit),
-      ).pipe(Effect.map((exits) => {
-        rejected.push(...exits.map(Exit.isFailure));
-        return [];
-      })),
-    })));
+    await Effect.runPromise(
+      Effect.scoped(
+        openSynchronization({
+          sourcePath,
+          outputPath,
+          statePath,
+          declare: () => Effect.succeed({ work: ["cleanup"], publish: Effect.void }),
+          handle: (_work: string, cleanup?: BoundCleanup) =>
+            Effect.forEach(declarations, (outputs) => (cleanup?.(outputs) ?? Effect.succeed(false)).pipe(Effect.exit)).pipe(
+              Effect.map((exits) => {
+                rejected.push(...exits.map(Exit.isFailure));
+                return [];
+              }),
+            ),
+        }),
+      ),
+    );
     // #then each rejection preserves every previously declared projection and protected tree
     expect({
       rejected,
@@ -282,9 +365,22 @@ test("a default state area overlapping the source root is rejected before source
   await Bun.write(join(sourcePath, "source.txt"), "Original source");
   try {
     // #when a public engine session tries to use that overlapping state layout
-    const exit = await Effect.runPromiseExit(Effect.scoped(openSynchronization({ sourcePath, outputPath, declare: () => Effect.succeed({ work: [], publish: Effect.void }), handle: (_work: string) => Effect.succeed([]) })));
+    const exit = await Effect.runPromiseExit(
+      Effect.scoped(
+        openSynchronization({
+          sourcePath,
+          outputPath,
+          declare: () => Effect.succeed({ work: [], publish: Effect.void }),
+          handle: (_work: string) => Effect.succeed([]),
+        }),
+      ),
+    );
     // #then source authority remains read-only, including before a scan begins
-    expect({ rejected: Exit.isFailure(exit), sourceNames: await readdir(sourcePath), bytes: await readFile(join(sourcePath, "source.txt"), "utf8") }).toEqual({ rejected: true, sourceNames: ["source.txt"], bytes: "Original source" });
+    expect({ rejected: Exit.isFailure(exit), sourceNames: await readdir(sourcePath), bytes: await readFile(join(sourcePath, "source.txt"), "utf8") }).toEqual({
+      rejected: true,
+      sourceNames: ["source.txt"],
+      bytes: "Original source",
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

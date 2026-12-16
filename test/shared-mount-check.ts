@@ -43,14 +43,23 @@ try {
   console.log("shared-mount: first container owns the configured DATA state area");
 
   // #when a second container mounts that volume under an alias and tries to acquire ownership
-  const contender = await command(["docker", "run", "--rm", ...mounts, image, "bun", "-e", `${imports}
+  const contender = await command([
+    "docker",
+    "run",
+    "--rm",
+    ...mounts,
+    image,
+    "bun",
+    "-e",
+    `${imports}
 await symlink("/derived", "/alias");
 const state = await Effect.runPromise(engineStatePath("/alias", "/alias/.sync-engine"));
 const inode = (await stat(state + "/lock")).ino;
 const exit = await Effect.runPromiseExit(acquireOutputTree("/alias", "/alias/.sync-engine"));
 if (Exit.isSuccess(exit)) { await exit.value(); process.exit(2); }
 console.log(JSON.stringify({state,inode,saved:await Bun.file(state + "/saved").text()}));
-process.exit(73);`]);
+process.exit(73);`,
+  ]);
   assert.equal(contender.code, 73, contender.stderr);
   const before: { state: string; inode: number; saved: string } = JSON.parse(contender.stdout);
   assert.deepEqual({ state: before.state, saved: before.saved }, { state: "/derived/.sync-engine", saved: "Persistent engine state" });
@@ -58,12 +67,21 @@ process.exit(73);`]);
 
   await successful(["docker", "exec", identity, "bun", "-e", 'await Bun.write("/derived/release", "release")']);
   assert.equal(await successful(["docker", "wait", identity]), "0");
-  const after = await successful(["docker", "run", "--rm", ...mounts, image, "bun", "-e", `${imports}
+  const after = await successful([
+    "docker",
+    "run",
+    "--rm",
+    ...mounts,
+    image,
+    "bun",
+    "-e",
+    `${imports}
 await symlink("/derived", "/alias");
 const release = await Effect.runPromise(acquireOutputTree("/alias", "/alias/.sync-engine"));
 const state = await Effect.runPromise(engineStatePath("/alias", "/alias/.sync-engine"));
 console.log(JSON.stringify({state,inode:(await stat(state + "/lock")).ino,saved:await Bun.file(state + "/saved").text()}));
-await release();`]);
+await release();`,
+  ]);
   // #then a recreated container acquires the same inode and retains state bytes on that mount
   assert.deepEqual(JSON.parse(after), before);
   console.log("shared-mount: recreated container acquired the same inode and retained state; PASS");

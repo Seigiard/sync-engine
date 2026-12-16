@@ -9,10 +9,11 @@ export class ScanFailed extends Data.TaggedError("ScanFailed")<{
 }> {}
 
 export function scanSource(sourcePath: string, includeSource?: (relativePath: string) => boolean): Effect.Effect<readonly SourceEntry[], ScanFailed> {
-  const read = <A>(path: string, run: () => Promise<A>) => Effect.tryPromise({
-    try: run,
-    catch: (cause) => new ScanFailed({ path, cause }),
-  }).pipe(Effect.uninterruptible);
+  const read = <A>(path: string, run: () => Promise<A>) =>
+    Effect.tryPromise({
+      try: run,
+      catch: (cause) => new ScanFailed({ path, cause }),
+    }).pipe(Effect.uninterruptible);
 
   return Effect.gen(function* () {
     const root = yield* read(sourcePath, () => lstat(sourcePath));

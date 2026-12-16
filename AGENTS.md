@@ -18,11 +18,11 @@ docker compose -f docker-compose.test.yml run --rm engine-test bun test test/wor
 docker compose -f docker-compose.test.yml run --rm engine-test bun test test/live.test.ts -t "<name>"
 ```
 
-Compose bind-mounts `src`, `test`, `scripts`, `tsconfig.json`, `bunfig.toml`, `.fallowrc.json`, `fallow-baseline.json` and `fallow-health-baseline.json`; pass `--build` after a change to `package.json` or `bun.lock`.
+Compose bind-mounts `src`, `test`, `scripts`, `tsconfig.json`, `bunfig.toml`, `.fallowrc.json`, `fallow-baseline.json`, `fallow-health-baseline.json` and `.oxfmtrc.json`; pass `--build` after a change to `package.json` or `bun.lock`.
 
-Host-safe, after `bun install`: `bun run lint`, `bun run typecheck`, `bun run fallow`, `mise run check:repo`. The model check is the one test free of `flock`, and the calibration baseline runs it on the host: `bun scripts/calibrate-live-model.ts --only none`.
+Host-safe, after `bun install`: `bun run lint`, `bun run format` (oxfmt writes in place), `bun run typecheck`, `bun run fallow`, `mise run check:repo`. The model check is the one test free of `flock`, and the calibration baseline runs it on the host: `bun scripts/calibrate-live-model.ts --only none`.
 
-`bun install` installs Lefthook from `lefthook.yml` in Git checkouts. Before commit, it scans staged changes for secrets and typos, lints staged code with Oxlint, re-stages fixes, and runs the full typecheck when TypeScript is staged. Before push, it runs the whole-project checks that need no Docker. Installs without `.git`, including Docker builds and published-package installs, skip hook setup. The full test suite uses the Docker commands above.
+`bun install` installs Lefthook from `lefthook.yml` in Git checkouts. Before commit, it scans staged changes for secrets and typos, lints and formats staged code with Oxlint and oxfmt, re-stages fixes, and runs the full typecheck when TypeScript is staged. Before push, it runs the whole-project checks that need no Docker. Installs without `.git`, including Docker builds and published-package installs, skip hook setup. The full test suite uses the Docker commands above.
 
 Manual checks:
 
@@ -52,7 +52,7 @@ The live API is split in two, and the split is load-bearing:
 
 `test/live-machine.test.ts` is a bounded-exhaustive model check over every event sequence up to `LIVE_MODEL_DEPTH` (default 10, about 80 s). Violations name an invariant id, e.g. `[P1]`. It also asserts coverage goals, so a depth below 10 goes red on `missingGoals` while the reducer is sound.
 
-`scripts/calibrate-live-model.ts` applies named mutations to the reducer; each must turn the model check red on its expected invariant. Mutations anchor on exact reducer text. After editing `src/live-machine.ts`, run `bun scripts/calibrate-live-model.ts --dry-run` and re-anchor every mutation it reports.
+`scripts/calibrate-live-model.ts` applies named mutations to the reducer; each must turn the model check red on its expected invariant. Mutations anchor on exact reducer text. `bun run check` runs `bun run check:calibration` (the `--dry-run`), so an edit to `src/live-machine.ts`, formatting included, that breaks an anchor fails the build: re-anchor every mutation it reports, then run those mutations with `--only` to confirm each still turns the model check red.
 
 ## Agent skills
 

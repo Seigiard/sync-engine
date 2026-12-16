@@ -41,21 +41,26 @@ export function acquireOutputTree(outputPath: string, statePath?: string): Effec
 
 export function acquireResolvedOutputTree(identity: OutputIdentity): Effect.Effect<() => Promise<void>, OutputOwnershipFailed> {
   return Effect.gen(function* () {
-    yield* Effect.tryPromise({ try: () => mkdir(identity.outputPath, { recursive: true }), catch: (cause) => new OutputOwnershipFailed({ path: identity.outputPath, cause }) }).pipe(Effect.uninterruptible);
+    yield* Effect.tryPromise({
+      try: () => mkdir(identity.outputPath, { recursive: true }),
+      catch: (cause) => new OutputOwnershipFailed({ path: identity.outputPath, cause }),
+    }).pipe(Effect.uninterruptible);
     return yield* Effect.tryPromise({
       try: async () => {
         await mkdir(identity.statePath, { recursive: true });
-        const holder = Bun.spawn([
-          "flock", "-w", "1", "-E", "73", join(identity.statePath, "lock"),
-          "sh", "-c", "printf 'locked\\n'; read -r _ || :",
-        ], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+        const holder = Bun.spawn(["flock", "-w", "1", "-E", "73", join(identity.statePath, "lock"), "sh", "-c", "printf 'locked\\n'; read -r _ || :"], {
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "ignore",
+        });
         const reader = holder.stdout.getReader();
         let released: Promise<void> | undefined;
-        const release = () => released ??= (async () => {
-          await holder.stdin.end();
-          const exit = await holder.exited;
-          if (exit !== 0) throw new Error(`Output lock holder exited with ${exit}`);
-        })();
+        const release = () =>
+          (released ??= (async () => {
+            await holder.stdin.end();
+            const exit = await holder.exited;
+            if (exit !== 0) throw new Error(`Output lock holder exited with ${exit}`);
+          })());
         try {
           const ready = await reader.read();
           if (ready.done || new TextDecoder().decode(ready.value) !== "locked\n") {

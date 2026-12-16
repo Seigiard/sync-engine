@@ -31,11 +31,7 @@ async function checkFixture(module: PureModule, fixture: string): Promise<CheckR
       stdout: "pipe",
       stderr: "pipe",
     });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
+    const [exitCode, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     return { exitCode, stdout, stderr };
   } finally {
     await rm(temporaryRoot, { recursive: true, force: true });
