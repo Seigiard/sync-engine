@@ -55,10 +55,10 @@ const mutations: readonly Mutation[] = [
     id: "M4",
     name: "a closed attempt reopens whenever payload is held (round 5)",
     expect: "H1",
-    search: `      if (phase.due === "arrived") {
-        const attempt = state.ids.attempt + 1;`,
-    replace: `      if (phase.due === "arrived" || state.owed.kind !== null) {
-        const attempt = state.ids.attempt + 1;`,
+    search: `  if (phase.due === "arrived") {
+    const attempt = state.ids.attempt + 1;`,
+    replace: `  if (phase.due === "arrived" || state.owed.kind !== null) {
+    const attempt = state.ids.attempt + 1;`,
   },
   {
     id: "M5",
@@ -71,8 +71,8 @@ const mutations: readonly Mutation[] = [
     id: "M6",
     name: "a failed attempt waits without settling completion",
     expect: "C2",
-    search: `        commands: [...readyCommands(state), { tag: "settleCompletion", gen: state.ids.gen, exit: { tag: "failure", cause } }],`,
-    replace: `        commands: [...readyCommands(state)],`,
+    search: `    commands: [...readyCommands(state), { tag: "settleCompletion", gen: state.ids.gen, exit: { tag: "failure", cause } }],`,
+    replace: `    commands: [...readyCommands(state)],`,
   },
   {
     id: "M7",
