@@ -14,14 +14,14 @@ interface OwnedOutput extends OutputIdentity {
 export function openOwnedOutput(sourcePath: string, outputPath: string, statePath?: string): Effect.Effect<OwnedOutput, OutputOwnershipFailed, Scope.Scope> {
   return Effect.gen(function* () {
     const identity = yield* resolveOutputIdentity(outputPath, statePath);
-    yield* Effect.tryPromise({
-      try: async () => {
+    yield* Effect.try({
+      try: () => {
         const source = resolve(sourcePath);
         if (pathsOverlap(source, identity.outputPath)) throw new Error("Source and output trees must be disjoint");
         if (pathsOverlap(source, identity.statePath)) throw new Error("Source and state trees must be disjoint");
       },
-      catch: (cause) => new OutputOwnershipFailed({ path: outputPath, cause }),
-    }).pipe(Effect.uninterruptible);
+      catch: (cause) => OutputOwnershipFailed.make({ path: outputPath, cause }),
+    });
 
     yield* Effect.acquireRelease(acquireResolvedOutputTree(identity), (release) => Effect.promise(release));
     let closed = false;

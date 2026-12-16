@@ -1,3 +1,8 @@
+import * as Arr from "effect/Array";
+import * as Record from "effect/Record";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+
 interface FreshnessIdentity {
   readonly resultKind: string;
   readonly sourcePaths: readonly string[];
@@ -16,12 +21,22 @@ interface FreshnessSourceStamp {
   readonly sources: readonly FreshnessSourceSnapshot[];
 }
 
+/** Persisted state: an object of identity keys to stamp texts. Values are checked per record. */
+const SavedState = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
+/** A result kind and its source paths. Trailing elements are tolerated, as the protocol always did. */
+const ResultIdentity = Schema.fromJsonString(Schema.TupleWithRest(Schema.Tuple([Schema.String, Schema.Array(Schema.String)]), [Schema.Unknown]));
+const Json = Schema.fromJsonString(Schema.Unknown);
+
+const decodeSavedState = Schema.decodeUnknownResult(SavedState);
+const decodeIdentity = Schema.decodeUnknownResult(ResultIdentity);
+const encodeJson = Schema.encodeResult(Json);
+
 export function decodeFreshnessRecords(savedText: string): Map<string, string> {
-  const saved: unknown = JSON.parse(savedText);
-  if (!isObjectRecord(saved)) throw new Error("Invalid freshness state");
+  const saved = decodeSavedState(savedText);
+  if (Result.isFailure(saved)) throw new Error("Invalid freshness state", { cause: saved.failure });
 
   const records = new Map<string, string>();
-  for (const [key, value] of Object.entries(saved)) {
+  for (const [key, value] of Record.toEntries(saved.success)) {
     decodeResultIdentity(key);
     if (typeof value !== "string") throw new Error("Invalid freshness record");
     records.set(key, value);
@@ -30,27 +45,21 @@ export function decodeFreshnessRecords(savedText: string): Map<string, string> {
 }
 
 export function encodeFreshnessRecords(records: ReadonlyMap<string, string>): string {
-  return JSON.stringify(Object.fromEntries(records));
+  return Result.getOrThrow(encodeJson(Record.fromEntries(records)));
 }
 
 export function decodeResultIdentity(key: string): FreshnessIdentity {
-  const identity: unknown = JSON.parse(key);
-  if (!isFreshnessIdentity(identity)) throw new Error("Invalid freshness record");
-  return { resultKind: identity[0], sourcePaths: identity[1] };
+  const identity = decodeIdentity(key);
+  if (Result.isFailure(identity)) throw new Error("Invalid freshness record", { cause: identity.failure });
+  return { resultKind: identity.success[0], sourcePaths: identity.success[1] };
 }
 
 export function encodeResultIdentity(descriptor: Pick<FreshnessIdentity, "resultKind" | "sourcePaths">): string {
-  return JSON.stringify([descriptor.resultKind, descriptor.sourcePaths]);
+  return Result.getOrThrow(encodeJson([descriptor.resultKind, descriptor.sourcePaths]));
 }
 
 export function encodeSourceStamp(stamp: FreshnessSourceStamp): string {
-  return JSON.stringify([stamp.processingVersion, stamp.check, stamp.sources.map((source) => [source.path, source.size, source.mtimeMs, source.digest])]);
-}
-
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function isFreshnessIdentity(value: unknown): value is [string, string[]] {
-  return Array.isArray(value) && typeof value[0] === "string" && Array.isArray(value[1]) && value[1].every((item: unknown) => typeof item === "string");
+  return Result.getOrThrow(
+    encodeJson([stamp.processingVersion, stamp.check, Arr.map(stamp.sources, (source) => [source.path, source.size, source.mtimeMs, source.digest])]),
+  );
 }

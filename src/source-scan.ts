@@ -1,23 +1,23 @@
-import { Data, Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { SourceEntry } from "./source-snapshot.ts";
 
-export class ScanFailed extends Data.TaggedError("ScanFailed")<{
-  readonly path: string;
-  readonly cause: unknown;
-}> {}
+export class ScanFailed extends Schema.TaggedError<ScanFailed, { readonly brand: unique symbol }>()("ScanFailed", {
+  path: Schema.String,
+  cause: Schema.Defect(),
+}) {}
 
 export function scanSource(sourcePath: string, includeSource?: (relativePath: string) => boolean): Effect.Effect<readonly SourceEntry[], ScanFailed> {
   const read = <A>(path: string, run: () => Promise<A>) =>
     Effect.tryPromise({
       try: run,
-      catch: (cause) => new ScanFailed({ path, cause }),
+      catch: (cause) => ScanFailed.make({ path, cause }),
     }).pipe(Effect.uninterruptible);
 
   return Effect.gen(function* () {
     const root = yield* read(sourcePath, () => lstat(sourcePath));
-    if (!root.isDirectory()) return yield* new ScanFailed({ path: sourcePath, cause: "Source root must be a directory" });
+    if (!root.isDirectory()) return yield* ScanFailed.make({ path: sourcePath, cause: "Source root must be a directory" });
     const entries: SourceEntry[] = [];
     const folders = [""];
 

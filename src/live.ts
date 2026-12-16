@@ -299,10 +299,10 @@ export function startLiveSynchronizationWithHooks<W, E, R>(
         const entry = attempts.get(attempt)!;
         // The activity reported this failure as its last act; wait for it so nothing runs once the lease is released.
         if (entry.activity !== undefined) yield* Fiber.await(entry.activity);
-        if (internal.beforeAttemptClose) yield* internal.beforeAttemptClose(attempt);
+        if (internal.beforeAttemptClose !== undefined) yield* internal.beforeAttemptClose(attempt);
         // Finalizers finish even if the session stops meanwhile: a half-closed scope could keep the lease.
         yield* Scope.close(entry.scope, Exit.failCause(cause)).pipe(Effect.uninterruptible);
-        if (internal.afterAttemptClose) yield* internal.afterAttemptClose(attempt);
+        if (internal.afterAttemptClose !== undefined) yield* internal.afterAttemptClose(attempt);
       });
       // A failing finalizer, such as a rejected lease release, still closes the attempt; its cause joins the attempt's.
       const closed = (failure: Cause.Cause<unknown> | null): Event<Cause.Cause<Failure>> =>
@@ -331,10 +331,10 @@ export function startLiveSynchronizationWithHooks<W, E, R>(
 
     // Finalizers run in reverse: admission stops first, then activities are joined, then attempt scopes release leases.
     // `Scope.close` is idempotent, so a scope its failed attempt already closed is skipped.
-    yield* Effect.addFinalizer(() => Effect.forEach([...attempts.values()], (entry) => Scope.close(entry.scope, Exit.void), { discard: true }));
+    yield* Effect.addFinalizer(() => Effect.forEach([...attempts.values()], (entry) => Scope.close(entry.scope, Exit.void), { concurrency: 1, discard: true }));
     yield* Effect.addFinalizer(() => Fiber.interruptAll([...fibers]));
     if ((options.reconcileIntervalMs ?? 0) > 0) {
-      yield* Effect.forkScoped(Effect.forever(Effect.sleep(options.reconcileIntervalMs!).pipe(Effect.andThen(report({ tag: "tick" })))));
+      yield* Effect.sleep(options.reconcileIntervalMs!).pipe(Effect.andThen(report({ tag: "tick" })), Effect.forever, Effect.forkScoped);
     }
     yield* Effect.addFinalizer(() => report({ tag: "stop" }));
     yield* execute(first.commands);
