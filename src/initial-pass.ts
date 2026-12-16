@@ -3,8 +3,6 @@ import type { FreshnessOptions, WorkInput } from "./freshness.ts";
 import type { SourceEntry } from "./source-snapshot.ts";
 import type { WorkOptions, WorkScheduler } from "./work.ts";
 
-export type { SourceEntry } from "./source-snapshot.ts";
-
 export interface InitialPlan<W, E, R> {
   /**
    * Application-defined minimum: runs first. A typed failure is reported after the minimum drains

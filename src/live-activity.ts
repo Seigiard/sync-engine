@@ -6,7 +6,7 @@ import type { PassRequest } from "./live-machine.ts";
 import { differences } from "./source-snapshot.ts";
 import type { SourceEntry } from "./source-snapshot.ts";
 
-export interface LaterActivityOptions<W, E, R> {
+interface LaterActivityOptions<W, E, R> {
   readonly baseline: readonly SourceEntry[];
   readonly sourcePath: string;
   readonly includeSource?: (relativePath: string) => boolean;
@@ -22,7 +22,7 @@ export interface LaterActivityOptions<W, E, R> {
  * Complete result of a later pass. `discharged` means the freshness commit
  * completed; `baseline` is the source snapshot advanced by that commit.
  */
-export type LaterActivityResult<E> =
+type LaterActivityResult<E> =
   | {
       readonly tag: "ok";
       readonly outcome: "complete" | "complete-with-errors";

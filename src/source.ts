@@ -5,7 +5,7 @@ import type { SourceEntry } from "./source-snapshot.ts";
 import { canonicalDestination } from "./ownership.ts";
 import { isPathWithin, pathsOverlap } from "./paths.ts";
 
-export interface SourceStat {
+interface SourceStat {
   readonly size: number;
   readonly mtimeMs: number;
   readonly isFile: () => boolean;

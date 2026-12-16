@@ -17,7 +17,7 @@ export type Availability = "prior-output" | "minimum-publication";
 
 export const INITIAL: PassRequest = { kind: "initial", force: false, changedPaths: [] };
 
-export type FollowUpKind = Exclude<PassRequest["kind"], "initial">;
+type FollowUpKind = Exclude<PassRequest["kind"], "initial">;
 
 /** Accepted request data. `kind` is null only in `Payload.empty`, the value that holds no request. */
 export interface Payload {
@@ -44,16 +44,16 @@ export const Payload = {
   },
 };
 
-export type Outcome<C> = { readonly tag: "complete" } | { readonly tag: "complete-with-errors" } | { readonly tag: "failed"; readonly cause: C };
+type Outcome<C> = { readonly tag: "complete" } | { readonly tag: "complete-with-errors" } | { readonly tag: "failed"; readonly cause: C };
 
 /** `carried`: due from before this attempt. `arrived`: a request was admitted during this attempt. */
-export type Due = "none" | "carried" | "arrived";
+type Due = "none" | "carried" | "arrived";
 
 /**
  * Busy phases (`opening`, `passing`, `closing`) own the outstanding completion generation `ids.gen`.
  * A pass is unclaimed (`declared: null`) until it claims its request for `declare`; requests until then join it.
  */
-export type Phase<C> =
+type Phase<C> =
   | { readonly tag: "opening"; readonly attempt: number; readonly freshness: "pending" | "ready"; readonly due: Due }
   | {
       readonly tag: "passing";
@@ -68,7 +68,7 @@ export type Phase<C> =
   | { readonly tag: "waiting"; readonly cause: C };
 
 /** Last allocated identities. `gen` is always the current completion generation. */
-export interface Ids {
+interface Ids {
   readonly attempt: number;
   readonly pass: number;
   readonly gen: number;
@@ -112,7 +112,7 @@ export type Command<C> =
   | { readonly tag: "settleCompletion"; readonly gen: number; readonly exit: Settlement<C> }
   | { readonly tag: "settleReady"; readonly exit: Settlement<C> };
 
-export interface Step<C> {
+interface Step<C> {
   readonly state: Session<C>;
   readonly commands: readonly Command<C>[];
   /** Set only for `request` events. */
@@ -148,7 +148,7 @@ export function invalidationTarget<C>(state: Session<C>): number | null {
   return phase.tag === "passing" || phase.tag === "running" ? phase.attempt : null;
 }
 
-export interface LiveView<C> {
+interface LiveView<C> {
   readonly state: "working" | "complete" | "complete-with-errors" | "failed" | "stopped";
   readonly pass: PassRequest | null;
   readonly followUp: PassRequest | null;

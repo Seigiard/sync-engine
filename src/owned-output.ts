@@ -4,7 +4,7 @@ import { acquireResolvedOutputTree, type OutputIdentity, OutputOwnershipFailed, 
 import { pathsOverlap } from "./paths.ts";
 import { removeBoundOutputs, type OutputCleanup } from "./source.ts";
 
-export interface OwnedOutput extends OutputIdentity {
+interface OwnedOutput extends OutputIdentity {
   readonly admit: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   readonly check: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   readonly cleanup: OutputCleanup;
