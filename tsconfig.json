@@ -210,7 +210,8 @@
             }
           },
           {
-            // These exports take optional trailing arguments; a dual form would be ambiguous. Follow-up: #36.
+            // These exports take optional trailing arguments, so a dual form would be ambiguous without an options-object API
+            // change. No consumer calls them data-last, so they stay exempt (decided in #36).
             "include": ["src/ownership.ts", "src/source.ts", "src/source-scan.ts", "src/owned-output.ts", "src/live.ts"],
             "options": {
               "diagnosticSeverity": {
