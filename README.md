@@ -25,7 +25,10 @@ Linux `flock`.
 `bun run check:pure-modules` validates that `src/live-machine.ts` (the
 live-session reducer), `src/source-snapshot.ts` (the source snapshot), and
 `src/freshness-codec.ts` (the freshness codec) keep runtime and I/O
-dependencies out of their pure-module boundaries.
+dependencies out of their pure-module boundaries. They may import only the
+`effect` submodules of pure functions over plain data that the checker lists,
+such as `effect/Array`, `effect/Record` and `effect/Schema`; the root `effect`
+entry stays out.
 
 ## Initial pass and scheduler
 

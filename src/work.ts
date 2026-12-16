@@ -1,4 +1,4 @@
-import { Cause, Deferred, Effect, Exit, Queue, type Scope } from "effect";
+import { Array as Arr, Cause, Deferred, Effect, Exit, Option, Queue, type Scope } from "effect";
 import type { OutputCleanup } from "./source.ts";
 
 export interface WorkFailure<W, E = unknown> {
@@ -48,9 +48,9 @@ export function createWorkScheduler<W, E, R>(options: WorkOptions<W, E, R>): Eff
     // queues behind intervening work. Each key is evaluated once, so a full plan costs linear time.
     // The queue is compacted in place: spreading it into call arguments overflows the engine limit on large plans.
     const enqueue = (work: readonly W[]) => {
-      const keys = work.map((item) => options.key?.(item));
+      const keys = Arr.map(work, (item) => options.key?.(item));
       const latest = new Map<string, number>();
-      keys.forEach((key, index) => {
+      Arr.forEach(keys, (key, index) => {
         if (key !== undefined) latest.set(key, index);
       });
       if (latest.size > 0) {
@@ -61,7 +61,7 @@ export function createWorkScheduler<W, E, R>(options: WorkOptions<W, E, R>): Eff
         }
         pending.length = kept;
       }
-      work.forEach((item, index) => {
+      Arr.forEach(work, (item, index) => {
         const key = keys[index];
         if (key === undefined || latest.get(key) === index) pending.push(item);
       });
@@ -69,23 +69,26 @@ export function createWorkScheduler<W, E, R>(options: WorkOptions<W, E, R>): Eff
 
     const clearError = (work: W) => {
       const key = options.failureKey?.(work);
-      const index = errors.findIndex((error) => (key === undefined ? Object.is(error.work, work) : options.failureKey?.(error.work) === key));
-      if (index !== -1) errors.splice(index, 1);
+      const index = Arr.findFirstIndex(errors, (error) => (key === undefined ? Object.is(error.work, work) : options.failureKey?.(error.work) === key));
+      if (Option.isSome(index)) errors.splice(index.value, 1);
     };
 
     const removeActive = (work: W) => {
-      const index = active.findIndex((item) => Object.is(item, work));
-      if (index !== -1) active.splice(index, 1);
+      const index = Arr.findFirstIndex(active, (item) => Object.is(item, work));
+      if (Option.isSome(index)) active.splice(index.value, 1);
     };
 
     const takeRunnable = (): { readonly found: true; readonly work: W } | { readonly found: false } => {
-      const index = pending.findIndex((work) => {
+      const index = Arr.findFirstIndex(pending, (work) => {
         const key = options.key?.(work);
 
         return key === undefined || !activeKeys.has(key);
       });
 
-      return index === -1 ? { found: false } : { found: true, work: pending.splice(index, 1)[0]! };
+      return Option.match(index, {
+        onNone: () => ({ found: false }),
+        onSome: (found) => ({ found: true, work: pending.splice(found, 1)[0]! }),
+      });
     };
 
     const wakeWorkers = () => {
@@ -124,7 +127,7 @@ export function createWorkScheduler<W, E, R>(options: WorkOptions<W, E, R>): Eff
               if (activeKey !== undefined) activeKeys.delete(activeKey);
               if (state !== "working") return "stopped" as const;
               if (Exit.isFailure(exit)) {
-                if (exit.cause.reasons.every((reason) => reason._tag === "Fail")) {
+                if (Arr.every(exit.cause.reasons, (reason) => reason._tag === "Fail")) {
                   clearError(work);
                   errors.push({ work, cause: exit.cause });
                   wakeWorkers();
@@ -152,7 +155,7 @@ export function createWorkScheduler<W, E, R>(options: WorkOptions<W, E, R>): Eff
       }
     });
 
-    yield* Effect.forEach(Array.from({ length: concurrency }), () => Effect.forkScoped(consume), { discard: true });
+    yield* Effect.forEach(Array.from({ length: concurrency }), () => Effect.forkScoped(consume), { concurrency: 1, discard: true });
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         state = "stopped";

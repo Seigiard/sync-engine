@@ -1,16 +1,6 @@
 {
   "kind": "health",
   "finding_counts": {
-    "scripts/calibrate-live-model.ts": {
-      "crap_moderate": {
-        "count": 2
-      }
-    },
-    "src/freshness.ts": {
-      "crap_moderate": {
-        "count": 1
-      }
-    },
     "src/live-machine.ts": {
       "crap_moderate": {
         "count": 1
@@ -26,10 +16,10 @@
     },
     "src/source.ts": {
       "complexity_moderate": {
-        "count": 2
+        "count": 1
       },
       "crap_moderate": {
-        "count": 2
+        "count": 1
       }
     },
     "src/work.ts": {

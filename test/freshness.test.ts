@@ -2,13 +2,13 @@ import { test, expect } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Cause, Effect, Exit, Scope } from "effect";
+import { Cause, DateTime, Effect, Exit, Scope } from "effect";
 import { openFreshness, openSynchronization, removeAssociatedOutputs, runInitialPass, type InitialPass } from "../src/index.ts";
 import { TestFailure } from "./test-failure.ts";
 
 const io = <A>(run: () => Promise<A>) =>
-  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
-const ancient = new Date("2020-01-01T00:00:00Z");
+  Effect.tryPromise({ try: run, catch: (cause) => TestFailure.make({ message: String(cause) }) }).pipe(Effect.uninterruptible);
+const ancient = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
 
 test("a new engine instance reuses a successfully published result without rewriting it", async () => {
   // #given an independently specified source and a real derived artifact
@@ -143,14 +143,12 @@ test.each(["hint", "content"])("%s detection replaces content whose size and mti
     // #when a replacement preserves both default metadata fields
     await Bun.write(source, "Replaced source");
     await utimes(source, ancient, ancient);
-    await Effect.runPromise(
-      Effect.scoped(
-        openSynchronization(initial).pipe(
-          Effect.flatMap((session) =>
-            mode === "hint" ? session.submit(["note"], { changedPaths: ["note.txt"] }).pipe(Effect.andThen(session.awaitCompletion)) : Effect.void,
-          ),
-        ),
+    await openSynchronization(initial).pipe(
+      Effect.flatMap((session) =>
+        mode === "hint" ? session.submit(["note"], { changedPaths: ["note.txt"] }).pipe(Effect.andThen(session.awaitCompletion)) : Effect.void,
       ),
+      Effect.scoped,
+      Effect.runPromise,
     );
     const current = await stat(source);
     // #then the public output reflects the replacement and the metadata really matches
@@ -192,10 +190,7 @@ test.each([
   const { root, sourcePath, outputPath, options } = await textTree();
   const source = join(sourcePath, "note.txt");
   await utimes(source, ancient, ancient);
-  let entered = () => {};
-  const written = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
+  const { promise: written, resolve: entered } = Promise.withResolvers<void>();
   const controller = new AbortController();
   try {
     await Effect.runPromise(runInitialPass(options()));
@@ -205,7 +200,7 @@ test.each([
         io(async () => {
           await Bun.write(join(outputPath, "note"), "Unfinished publication");
           entered();
-        }).pipe(Effect.andThen(mode === "failure" ? Effect.fail(new TestFailure({ message: "Cannot finish" })) : Effect.never)),
+        }).pipe(Effect.andThen(mode === "failure" ? Effect.fail(TestFailure.make({ message: "Cannot finish" })) : Effect.never)),
     };
     // #when output is written but required work fails or gets interrupted before success
     const running = Effect.runPromiseExit(
@@ -254,7 +249,7 @@ test("a required dependent failure leaves the successful upstream eligible for r
             .handle(work)
             .pipe(Effect.as(["dependent"]))
         : fail
-          ? Effect.fail(new TestFailure({ message: "Dependent failed" }))
+          ? Effect.fail(TestFailure.make({ message: "Dependent failed" }))
           : io(async () => {
               await Bun.write(join(outputPath, "dependent"), await readFile(join(outputPath, "note"), "utf8"));
               return [] as string[];
@@ -279,14 +274,8 @@ test("a required dependent failure leaves the successful upstream eligible for r
 test("a source changed during processing is not recorded as a current result", async () => {
   // #given real work held after publishing the earlier source it actually read
   const { root, sourcePath, outputPath, options } = await textTree();
-  let entered = () => {};
-  let release = () => {};
-  const published = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
-  const released = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { promise: published, resolve: entered } = Promise.withResolvers<void>();
+  const { promise: released, resolve: release } = Promise.withResolvers<void>();
   try {
     const held = {
       ...options(),
@@ -327,14 +316,8 @@ test("a hint during active equal-stamp work prevents an earlier read from becomi
   const { root, sourcePath, outputPath, options } = await textTree();
   const source = join(sourcePath, "note.txt");
   await utimes(source, ancient, ancient);
-  let entered = () => {};
-  let release = () => {};
-  const read = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
-  const released = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { promise: read, resolve: entered } = Promise.withResolvers<void>();
+  const { promise: released, resolve: release } = Promise.withResolvers<void>();
   try {
     await Effect.runPromise(runInitialPass(options()));
     const held = {
@@ -349,25 +332,23 @@ test("a hint during active equal-stamp work prevents an earlier read from becomi
         }),
     };
     // #when a public hint arrives during processing, even before later work is declared
-    await Effect.runPromise(
-      Effect.scoped(
-        openSynchronization(held).pipe(
-          Effect.flatMap((session) =>
-            session.submit(["note"]).pipe(
-              Effect.andThen(
-                io(async () => {
-                  await read;
-                  await Bun.write(source, "Replaced source");
-                  await utimes(source, ancient, ancient);
-                }),
-              ),
-              Effect.andThen(session.submit([], { changedPaths: ["note.txt"] })),
-              Effect.andThen(Effect.sync(release)),
-              Effect.andThen(session.awaitCompletion),
-            ),
+    await openSynchronization(held).pipe(
+      Effect.flatMap((session) =>
+        session.submit(["note"]).pipe(
+          Effect.andThen(
+            io(async () => {
+              await read;
+              await Bun.write(source, "Replaced source");
+              await utimes(source, ancient, ancient);
+            }),
           ),
+          Effect.andThen(session.submit([], { changedPaths: ["note.txt"] })),
+          Effect.andThen(Effect.sync(release)),
+          Effect.andThen(session.awaitCompletion),
         ),
       ),
+      Effect.scoped,
+      Effect.runPromise,
     );
     await Effect.runPromise(runInitialPass(options()));
     // #then a fresh instance replays the dirty source instead of accepting the earlier read
@@ -464,10 +445,7 @@ test("a dirty retained record is saved before its handler observes the state fil
             freshness: {
               describe: () => ({ sourcePaths: ["note.txt"], resultKind: "text", processingVersion: "v1", outputPaths: ["note"] }),
             },
-            handle: () =>
-              io(async () => {
-                return [await readFile(join(statePath, "freshness.json"), "utf8")] as string[];
-              }),
+            handle: () => io(async () => [await readFile(join(statePath, "freshness.json"), "utf8")] as string[]),
           },
           statePath,
         );

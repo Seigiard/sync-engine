@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { isAbsolute, join, normalize } from "node:path";
-import { Data, Effect } from "effect";
+import { Array as Arr, Effect, Schema, Semaphore, String as Str } from "effect";
 import {
   decodeFreshnessRecords,
   decodeResultIdentity,
@@ -32,12 +32,23 @@ export interface WorkInput {
   readonly force?: boolean;
 }
 
-export class FreshnessFailed extends Data.TaggedError("FreshnessFailed")<{
-  readonly cause: unknown;
-}> {}
+export class FreshnessFailed extends Schema.TaggedError<FreshnessFailed, { readonly brand: unique symbol }>()("FreshnessFailed", {
+  cause: Schema.Defect(),
+}) {}
 
-const io = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (cause) => new FreshnessFailed({ cause }) }).pipe(Effect.uninterruptible);
+const failure = (cause: unknown) => FreshnessFailed.make({ cause });
+const io = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: failure });
+const attempt = <A>(run: () => A) => Effect.try({ try: run, catch: failure });
+const isMissing = (cause: unknown) => cause instanceof Error && "code" in cause && cause.code === "ENOENT";
 const isAbsentPath = (cause: unknown) => cause instanceof Error && "code" in cause && (cause.code === "ENOENT" || cause.code === "ENOTDIR");
+/** Runs a filesystem read; an absent path succeeds with `undefined` instead of failing. */
+const unlessAbsent = <A>(run: () => Promise<A>, absent: (cause: unknown) => boolean) =>
+  io(run).pipe(
+    Effect.catchIf(
+      (failed) => absent(failed.cause),
+      () => Effect.undefined,
+    ),
+  );
 
 function checkedPath(root: string, path: string) {
   const normalized = normalize(path);
@@ -57,80 +68,62 @@ export function openFreshness<W, E, R>(
     let failed = false;
     const path = join(statePath, "freshness.json");
 
-    if (options.freshness)
-      yield* io(async () => {
-        await mkdir(statePath, { recursive: true });
-        let text: string;
-        try {
-          text = await readFile(path, "utf8");
-        } catch (cause) {
-          if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return;
-          throw cause;
-        }
-        for (const [key, value] of decodeFreshnessRecords(text)) {
+    if (options.freshness !== undefined)
+      yield* Effect.gen(function* () {
+        yield* io(() => mkdir(statePath, { recursive: true }));
+        const text = yield* unlessAbsent(() => readFile(path, "utf8"), isMissing);
+        if (text === undefined) return;
+        for (const [key, value] of yield* attempt(() => decodeFreshnessRecords(text))) {
           records.set(key, value);
         }
-      });
+      }).pipe(Effect.uninterruptible);
 
-    let saving = Promise.resolve();
-    const save = () => {
-      if (!options.freshness) return Promise.resolve();
-      const text = encodeFreshnessRecords(records);
-      const next = saving.then(async () => {
-        await writeFile(`${path}.tmp`, text);
-        await rename(`${path}.tmp`, path);
-      });
-      saving = next.catch(() => {});
-      return next;
-    };
+    const writeRecords = Effect.gen(function* () {
+      const text = yield* attempt(() => encodeFreshnessRecords(records));
+      yield* io(() => writeFile(`${path}.tmp`, text));
+      yield* io(() => rename(`${path}.tmp`, path));
+    });
+    // Saves run one at a time. The semaphore does not serve waiters in arrival order, so each save encodes the
+    // records when it holds the permit: a later save can never be overwritten by an older snapshot.
+    const saving = yield* Semaphore.make(1);
+    const save = options.freshness === undefined ? Effect.void : Semaphore.withPermit(saving, writeRecords).pipe(Effect.uninterruptible);
     const identity = (descriptor: ResultDescriptor) => encodeResultIdentity(descriptor);
     const invalidateKey = (key: string) => {
       records.delete(key);
       candidates.delete(key);
       revisions.set(key, (revisions.get(key) ?? 0) + 1);
     };
-    const stamp = async (descriptor: ResultDescriptor) => {
-      const sources: FreshnessSourceSnapshot[] = [];
-      for (const source of descriptor.sourcePaths) {
-        const absolute = checkedPath(options.sourcePath, source);
-        let info;
-        try {
-          info = await lstat(absolute);
-        } catch (cause) {
-          // A vanished source differs from a prior present source. If a handler confirms absence successfully,
-          // the absent stamp can be retained until the source returns.
-          if (isAbsentPath(cause)) {
-            sources.push({ path: source, size: null, mtimeMs: null, digest: null });
-            continue;
-          }
-          throw cause;
-        }
-        if (!info.isFile() && !info.isDirectory()) throw new Error(`Unsupported freshness source: ${source}`);
-        const digest =
-          options.freshness?.check === "content" && info.isFile()
-            ? createHash("sha256")
-                .update(await readFile(absolute))
-                .digest("hex")
-            : null;
-        sources.push({ path: source, size: info.size, mtimeMs: info.mtimeMs, digest });
-      }
-      return encodeSourceStamp({
-        processingVersion: descriptor.processingVersion,
-        check: options.freshness?.check ?? "metadata",
-        sources,
+    const snapshot = (source: string): Effect.Effect<FreshnessSourceSnapshot, FreshnessFailed> =>
+      Effect.gen(function* () {
+        const absolute = yield* attempt(() => checkedPath(options.sourcePath, source));
+        // A vanished source differs from a prior present source. If a handler confirms absence successfully,
+        // the absent stamp can be retained until the source returns.
+        const info = yield* unlessAbsent(() => lstat(absolute), isAbsentPath);
+        if (info === undefined) return { path: source, size: null, mtimeMs: null, digest: null };
+        if (!info.isFile() && !info.isDirectory()) return yield* failure(new Error(`Unsupported freshness source: ${source}`));
+        const content = options.freshness?.check === "content" && info.isFile() ? yield* io(() => readFile(absolute)) : undefined;
+        const digest = content === undefined ? null : createHash("sha256").update(content).digest("hex");
+        return { path: source, size: info.size, mtimeMs: info.mtimeMs, digest };
       });
-    };
-    const outputsExist = async (descriptor: ResultDescriptor) => {
-      for (const output of descriptor.outputPaths) {
-        try {
-          await lstat(checkedPath(options.outputPath, output));
-        } catch (cause) {
-          if (isAbsentPath(cause)) return false;
-          throw cause;
+    const stamp = (descriptor: ResultDescriptor): Effect.Effect<string, FreshnessFailed> =>
+      Effect.gen(function* () {
+        const sources = yield* Effect.forEach(descriptor.sourcePaths, snapshot, { concurrency: 1 });
+        return yield* attempt(() =>
+          encodeSourceStamp({
+            processingVersion: descriptor.processingVersion,
+            check: options.freshness?.check ?? "metadata",
+            sources,
+          }),
+        );
+      }).pipe(Effect.uninterruptible);
+    const outputsExist = (descriptor: ResultDescriptor): Effect.Effect<boolean, FreshnessFailed> =>
+      Effect.gen(function* () {
+        for (const output of descriptor.outputPaths) {
+          const absolute = yield* attempt(() => checkedPath(options.outputPath, output));
+          if ((yield* unlessAbsent(() => lstat(absolute), isAbsentPath)) === undefined) return false;
         }
-      }
-      return true;
-    };
+        return true;
+      }).pipe(Effect.uninterruptible);
 
     const handleAndInvalidateDownstream = (work: W, cleanup?: OutputCleanup): Effect.Effect<readonly W[], E | FreshnessFailed, R> =>
       Effect.gen(function* () {
@@ -139,21 +132,24 @@ export function openFreshness<W, E, R>(
         let invalidatedDownstream = false;
         for (const item of downstream) {
           const dependent = options.freshness?.describe(item);
-          if (dependent) {
+          if (dependent !== undefined) {
             invalidateKey(identity(dependent));
             invalidatedDownstream = true;
           }
         }
-        if (invalidatedDownstream) yield* io(save);
+        if (invalidatedDownstream) yield* save;
         return downstream;
       });
     /** Keeps the result as a commit candidate only if its sources, outputs and revision held still while it ran. */
     const retainIfUnchanged = (descriptor: ResultDescriptor, key: string, before: string, revision: number): Effect.Effect<void, FreshnessFailed> =>
       Effect.gen(function* () {
-        const after = yield* io(() => stamp(descriptor));
-        const present = yield* io(() => outputsExist(descriptor));
+        const after = yield* stamp(descriptor);
+        const present = yield* outputsExist(descriptor);
         if (revision === revisions.get(key) && before === after && present) candidates.set(key, { descriptor, stamp: before, revision });
       });
+    const isHinted = (input: WorkInput, sources: readonly string[]) =>
+      input.changedPaths !== undefined &&
+      Arr.some(input.changedPaths, (hint) => Arr.some(sources, (source) => source === hint || Str.startsWith(`${hint}/`)(source)));
 
     return {
       beginBatch: Effect.sync(() => {
@@ -161,31 +157,30 @@ export function openFreshness<W, E, R>(
         candidates.clear();
       }),
       invalidateWork: (work: readonly W[]) =>
-        io(async () => {
+        Effect.gen(function* () {
           for (const item of work) {
-            const descriptor = options.freshness?.describe(item);
-            if (descriptor) invalidateKey(identity(descriptor));
+            const descriptor = yield* attempt(() => options.freshness?.describe(item));
+            if (descriptor !== undefined) invalidateKey(identity(descriptor));
           }
-          await save();
-        }),
+          yield* save;
+        }).pipe(Effect.uninterruptible),
       invalidate: (input: WorkInput = {}) =>
-        io(async () => {
+        Effect.gen(function* () {
           for (const key of new Set([...records.keys(), ...candidates.keys(), ...revisions.keys()])) {
-            const { sourcePaths: sources } = decodeResultIdentity(key);
-            if (input.force || input.changedPaths?.some((hint) => sources.some((source) => source === hint || source.startsWith(`${hint}/`))))
-              invalidateKey(key);
+            const { sourcePaths: sources } = yield* attempt(() => decodeResultIdentity(key));
+            if (input.force === true || isHinted(input, sources)) invalidateKey(key);
           }
-          await save();
-        }),
+          yield* save;
+        }).pipe(Effect.uninterruptible),
       handle: (work: W, cleanup?: OutputCleanup): Effect.Effect<readonly W[], E | FreshnessFailed, R> =>
         Effect.gen(function* () {
           const descriptor = options.freshness?.describe(work);
-          if (!descriptor) return yield* handleAndInvalidateDownstream(work, cleanup);
+          if (descriptor === undefined) return yield* handleAndInvalidateDownstream(work, cleanup);
           const key = identity(descriptor);
-          const before = yield* io(() => stamp(descriptor));
-          if (records.get(key) === before && (yield* io(() => outputsExist(descriptor)))) return [];
+          const before = yield* stamp(descriptor);
+          if (records.get(key) === before && (yield* outputsExist(descriptor))) return [];
           invalidateKey(key);
-          yield* io(save);
+          yield* save;
           const revision = revisions.get(key)!;
           const downstream = yield* handleAndInvalidateDownstream(work, cleanup);
           yield* retainIfUnchanged(descriptor, key, before, revision);
@@ -197,21 +192,21 @@ export function openFreshness<W, E, R>(
             }),
           ),
         ),
-      commit: io(async () => {
+      commit: Effect.gen(function* () {
         if (failed) {
           candidates.clear();
           failed = false;
           return;
         }
-        for (const [key, candidate] of Array.from(candidates)) {
-          const current = await stamp(candidate.descriptor);
-          const present = await outputsExist(candidate.descriptor);
+        for (const [key, candidate] of Arr.fromIterable(candidates)) {
+          const current = yield* stamp(candidate.descriptor);
+          const present = yield* outputsExist(candidate.descriptor);
           // Admission can invalidate a result while these filesystem reads are pending.
           if (candidate.revision === revisions.get(key) && candidate.stamp === current && present) records.set(key, candidate.stamp);
           if (candidates.get(key) === candidate) candidates.delete(key);
         }
-        await save();
-      }),
+        yield* save;
+      }).pipe(Effect.uninterruptible),
     };
   });
 }

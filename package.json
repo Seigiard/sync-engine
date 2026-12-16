@@ -15,7 +15,8 @@
     "url": "https://github.com/Seigiard/sync-engine.git"
   },
   "scripts": {
-    "check": "bun run lint && bun run format:check && bun run typecheck && bun run fallow && bun run check:pure-modules && bun run check:calibration && bun test",
+    "check": "bun run lint && bun run format:check && bun run typecheck && bun run check:effect-rules && bun run fallow && bun run check:pure-modules && bun run check:calibration && bun test",
+    "check:effect-rules": "bun scripts/check-effect-rules.ts",
     "check:pure-modules": "bun scripts/check-pure-modules.ts",
     "check:calibration": "bun scripts/calibrate-live-model.ts --dry-run",
     "lint": "oxlint --deny-warnings src test scripts",

@@ -1,4 +1,6 @@
-import { Data } from "effect";
+import { Schema } from "effect";
 
 // A tagged stand-in for the failures and defects that consumer callbacks raise in tests.
-export class TestFailure extends Data.TaggedError("TestFailure")<{ readonly message: string }> {}
+export class TestFailure extends Schema.TaggedError<TestFailure, { readonly brand: unique symbol }>()("TestFailure", {
+  message: Schema.String,
+}) {}

@@ -1,4 +1,4 @@
-import { Cause, Effect, Exit, Scope } from "effect";
+import { Array as Arr, Cause, Effect, Exit, Scope } from "effect";
 import { scanSource, type ScanFailed } from "./source-scan.ts";
 import type { FreshnessFailed } from "./freshness.ts";
 import type { InitialPlan, Synchronization } from "./initial-pass.ts";
@@ -70,12 +70,12 @@ export function runLaterActivity<W, E, R>(options: LaterActivityOptions<W, E, R>
       if (Exit.isSuccess(closed)) return yield* exit;
       return yield* Effect.failCause(Exit.isFailure(exit) ? Cause.combine(exit.cause, closed.cause) : closed.cause);
     });
-    const exit = yield* Effect.exit(Effect.interruptible(body));
+    const exit = yield* body.pipe(Effect.interruptible, Effect.exit);
     if (Exit.isSuccess(exit)) return { tag: "ok", ...exit.value, baseline };
 
     const status = yield* options.synchronization.status;
     // Typed failures keep the attempt; a defect, an interruption or a failed scheduler ends it.
-    const endsAttempt = exit.cause.reasons.some((reason) => reason._tag !== "Fail") || status.state === "failed";
+    const endsAttempt = Arr.some(exit.cause.reasons, (reason) => reason._tag !== "Fail") || status.state === "failed";
     return {
       tag: "fail",
       cause: exit.cause as Cause.Cause<E | FreshnessFailed | ScanFailed>,

@@ -1,15 +1,32 @@
 import { readFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
+import { Array as Arr, Console, Effect, Number as Num, Option, String as Str, pipe } from "effect";
 
 const root = resolve(import.meta.dir, "..");
 const pureModules = ["src/live-machine.ts", "src/source-snapshot.ts", "src/freshness-codec.ts"] as const;
+// Effect modules of pure functions over plain data. The root "effect" entry and runtime modules (Effect, Layer, Stream) stay out.
+const pureEffectModules = [
+  "effect/Array",
+  "effect/Boolean",
+  "effect/Equivalence",
+  "effect/Function",
+  "effect/Number",
+  "effect/Option",
+  "effect/Order",
+  "effect/Predicate",
+  "effect/Record",
+  "effect/Result",
+  "effect/Schema",
+  "effect/String",
+] as const;
 const transpiler = new Bun.Transpiler({ loader: "ts" });
 
-const modulePath = (path: string) => relative(root, path).replaceAll("\\", "/");
+const modulePath = (path: string) => Str.replaceAll("\\", "/")(relative(root, path));
 
-const isRelative = (specifier: string) => specifier.startsWith(".");
+const isRelative = (specifier: string) => Str.startsWith(".")(specifier);
 
 const checkSpecifier = (module: string, line: number, specifier: string, source: string) => {
+  if (pureEffectModules.includes(specifier as (typeof pureEffectModules)[number])) return null;
   if (!isRelative(specifier)) {
     return `${module}:${line}: pure module imports runtime dependency "${specifier}"${source}`;
   }
@@ -22,22 +39,34 @@ const checkSpecifier = (module: string, line: number, specifier: string, source:
   return null;
 };
 
+// String.indexOf from effect takes no start position; this restores the native `indexOf(needle, from)` result.
+const indexFrom = (source: string, needle: string, from: number) =>
+  pipe(
+    source,
+    Str.slice(from),
+    Str.indexOf(needle),
+    Option.map((index) => index + from),
+  );
+
 const locationOf = (source: string, specifier: string, from: number) => {
-  const doubleQuoted = source.indexOf(`"${specifier}"`, from);
-  const singleQuoted = source.indexOf(`'${specifier}'`, from);
-  const index = [doubleQuoted, singleQuoted].filter((candidate) => candidate >= 0).sort((left, right) => left - right)[0] ?? 0;
-  const lineStart = source.lastIndexOf("\n", index - 1) + 1;
-  const lineEnd = source.indexOf("\n", index);
+  const index = pipe(
+    [indexFrom(source, `"${specifier}"`, from), indexFrom(source, `'${specifier}'`, from)],
+    Arr.flatMap(Option.toArray),
+    Arr.sort(Num.Order),
+    Arr.head,
+    Option.getOrElse(() => 0),
+  );
+  const lineStart = pipe(source, Str.slice(0, Num.max(index, 1)), Str.lastIndexOf("\n"), Option.match({ onNone: () => 0, onSome: (newline) => newline + 1 }));
+  const lineEnd = Option.getOrElse(indexFrom(source, "\n", index), () => source.length);
   return {
     index,
-    line: source.slice(0, index).split("\n").length,
-    text: source.slice(lineStart, lineEnd < 0 ? source.length : lineEnd).trim(),
+    line: pipe(source, Str.slice(0, index), Str.split("\n")).length,
+    text: pipe(source, Str.slice(lineStart, lineEnd), Str.trim),
   };
 };
 
-const violations: string[] = [];
-for (const module of pureModules) {
-  const source = await readFile(resolve(root, module), "utf8");
+const violationsIn = (module: string, source: string) => {
+  const violations: string[] = [];
   let searchFrom = 0;
   for (const dependency of transpiler.scanImports(source)) {
     const location = locationOf(source, dependency.path, searchFrom);
@@ -45,12 +74,23 @@ for (const module of pureModules) {
     const violation = checkSpecifier(module, location.line, dependency.path, ` (${location.text})`);
     if (violation !== null) violations.push(violation);
   }
-}
+  return violations;
+};
 
-if (violations.length > 0) {
-  console.error("Pure module dependency check failed:");
-  for (const violation of violations) console.error(`- ${violation}`);
-  process.exit(1);
-}
+const program = Effect.gen(function* () {
+  const violations = yield* Effect.forEach(
+    pureModules,
+    (module) => Effect.promise(() => readFile(resolve(root, module), "utf8")).pipe(Effect.map((source) => violationsIn(module, source))),
+    { concurrency: 1 },
+  ).pipe(Effect.map(Arr.flatten));
 
-console.log(`Pure module dependency check passed: ${pureModules.join(", ")}`);
+  if (violations.length > 0) {
+    yield* Console.error("Pure module dependency check failed:");
+    yield* Effect.forEach(violations, (violation) => Console.error(`- ${violation}`), { concurrency: 1, discard: true });
+    return yield* Effect.sync(() => process.exit(1));
+  }
+
+  yield* Console.log(`Pure module dependency check passed: ${Arr.join(pureModules, ", ")}`);
+});
+
+await Effect.runPromise(program);

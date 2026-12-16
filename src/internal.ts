@@ -22,7 +22,7 @@ export function openSynchronizationInternal<W, E, R>(
     // Validate before creating output directories, including aliases through existing symlinks.
     const source = yield* Effect.tryPromise({
       try: () => realpath(options.sourcePath),
-      catch: (cause) => new ScanFailed({ path: options.sourcePath, cause }),
+      catch: (cause) => ScanFailed.make({ path: options.sourcePath, cause }),
     }).pipe(Effect.uninterruptible);
 
     const owned = yield* openOwnedOutput(source, options.outputPath, options.statePath);
@@ -37,7 +37,7 @@ export function openSynchronizationInternal<W, E, R>(
       const prepared = yield* scheduler.status;
       if (prepared.errors.length > 0) return yield* Effect.failCause(prepared.errors[0]!.cause);
     }
-    if (options.onMinimum) yield* options.onMinimum;
+    if (options.onMinimum !== undefined) yield* options.onMinimum;
     yield* scheduler.submit(plan.work);
     yield* scheduler.awaitCompletion;
     const completed = yield* scheduler.status;
