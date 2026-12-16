@@ -33,7 +33,7 @@ export const Payload = {
   of: (kind: FollowUpKind, force: boolean, paths: readonly string[]): Payload => ({ kind, force, paths: [...new Set(paths)] }),
   /** A monoid with `empty` as identity: force is kept, paths are united in order, and "resync" outranks the latest kind. */
   combine: (left: Payload, right: Payload): Payload => ({
-    kind: left.kind === "resync" || right.kind === "resync" ? "resync" : right.kind ?? left.kind,
+    kind: left.kind === "resync" || right.kind === "resync" ? "resync" : (right.kind ?? left.kind),
     force: left.force || right.force,
     paths: [...new Set([...left.paths, ...right.paths])],
   }),
@@ -55,7 +55,14 @@ export type Due = "none" | "carried" | "arrived";
  */
 export type Phase<C> =
   | { readonly tag: "opening"; readonly attempt: number; readonly freshness: "pending" | "ready"; readonly due: Due }
-  | { readonly tag: "passing"; readonly attempt: number; readonly pass: number; readonly payload: Payload; readonly declared: PassRequest | null; readonly due: "none" | "arrived" }
+  | {
+      readonly tag: "passing";
+      readonly attempt: number;
+      readonly pass: number;
+      readonly payload: Payload;
+      readonly declared: PassRequest | null;
+      readonly due: "none" | "arrived";
+    }
   | { readonly tag: "running"; readonly attempt: number; readonly last: Outcome<C> }
   | { readonly tag: "closing"; readonly attempt: number; readonly cause: C; readonly due: Due }
   | { readonly tag: "waiting"; readonly cause: C };
@@ -75,10 +82,10 @@ interface Shared<C> {
 }
 
 export type Session<C> =
-  | Shared<C> & { readonly tag: "live"; readonly phase: Phase<C>; readonly owed: Payload; readonly ready: "pending" | "settled" }
+  | (Shared<C> & { readonly tag: "live"; readonly phase: Phase<C>; readonly owed: Payload; readonly ready: "pending" | "settled" })
   /** A fatal failure: admission is closed and the attempt scope is closing before waiters learn the cause. */
-  | Shared<C> & { readonly tag: "halting"; readonly attempt: number; readonly cause: C; readonly ready: "pending" | "settled" }
-  | Shared<C> & { readonly tag: "stopped"; readonly attempt: number | null };
+  | (Shared<C> & { readonly tag: "halting"; readonly attempt: number; readonly cause: C; readonly ready: "pending" | "settled" })
+  | (Shared<C> & { readonly tag: "stopped"; readonly attempt: number | null });
 
 export type Event<C> =
   | { readonly tag: "request"; readonly payload: Payload; readonly appliedTo: number | null }
@@ -155,12 +162,18 @@ export function view<C>(state: Session<C>): LiveView<C> {
   const shared = { failure: state.failure, availability: state.availability };
   if (state.tag !== "live") return { ...shared, state: "stopped", pass: null, followUp: null, work: { attempt: state.attempt, fallback: "stopped" } };
   const phase = state.phase;
-  const owed = (due: boolean) => due ? Payload.request(state.owed) : null;
+  const owed = (due: boolean) => (due ? Payload.request(state.owed) : null);
   switch (phase.tag) {
     case "opening":
       return { ...shared, state: "working", pass: INITIAL, followUp: owed(phase.due !== "none"), work: { attempt: null, fallback: "working" } };
     case "passing":
-      return { ...shared, state: "working", pass: phase.declared ?? Payload.request(phase.payload), followUp: owed(phase.due === "arrived"), work: { attempt: phase.attempt, fallback: "working" } };
+      return {
+        ...shared,
+        state: "working",
+        pass: phase.declared ?? Payload.request(phase.payload),
+        followUp: owed(phase.due === "arrived"),
+        work: { attempt: phase.attempt, fallback: "working" },
+      };
     case "running":
       return { ...shared, state: phase.last.tag, pass: null, followUp: null, work: { attempt: phase.attempt, fallback: "failed" } };
     case "closing":
@@ -179,7 +192,7 @@ const fatal = <C>(state: Live<C>) => !state.recovery || state.availability === n
 
 const watcher = (changes: readonly string[]) => Payload.of("watcher", false, changes);
 
-const readyCommands = <C>(state: Live<C>): Command<C>[] => state.ready === "pending" ? [{ tag: "settleReady", exit: { tag: "success" } }] : [];
+const readyCommands = <C>(state: Live<C>): Command<C>[] => (state.ready === "pending" ? [{ tag: "settleReady", exit: { tag: "success" } }] : []);
 
 /** Moves all of `owed` into a new pass of the current generation. */
 function startPass<C>(state: Live<C>, attempt: number, owed: Payload, gen = state.ids.gen): { state: Live<C>; command: Command<C> } {
@@ -194,9 +207,10 @@ function admit<C>(state: Live<C>, payload: Payload, appliedTo: number | null): S
   const owed = Payload.combine(state.owed, payload);
   const target = invalidationTarget(state);
   // The interpreter invalidated on `appliedTo` before this step; the target may have changed during that gap.
-  const retarget: Command<C>[] = target !== null && target !== appliedTo && Payload.invalidates(payload)
-    ? [{ tag: "invalidate", attempt: target, force: payload.force, paths: payload.paths }]
-    : [];
+  const retarget: Command<C>[] =
+    target !== null && target !== appliedTo && Payload.invalidates(payload)
+      ? [{ tag: "invalidate", attempt: target, force: payload.force, paths: payload.paths }]
+      : [];
   const phase = state.phase;
   switch (phase.tag) {
     case "passing":
@@ -214,7 +228,12 @@ function admit<C>(state: Live<C>, payload: Payload, appliedTo: number | null): S
     case "waiting": {
       const attempt = state.ids.attempt + 1;
       return {
-        state: { ...state, phase: { tag: "opening", attempt, freshness: "pending", due: "carried" }, owed, ids: { ...state.ids, attempt, gen: state.ids.gen + 1 } },
+        state: {
+          ...state,
+          phase: { tag: "opening", attempt, freshness: "pending", due: "carried" },
+          owed,
+          ids: { ...state.ids, attempt, gen: state.ids.gen + 1 },
+        },
         commands: [{ tag: "startAttempt", attempt }],
         admission: "started",
       };
@@ -228,7 +247,11 @@ function stop<C>(state: Exclude<Session<C>, { readonly tag: "stopped" }>): Step<
   const commands: Command<C>[] = [];
   if (busy) commands.push({ tag: "settleCompletion", gen: state.ids.gen, exit: { tag: "interrupt" } });
   if (state.ready === "pending") commands.push({ tag: "settleReady", exit: { tag: "interrupt" } });
-  return { state: { tag: "stopped", attempt, failure: state.failure, availability: state.availability, recovery: state.recovery, ids: state.ids }, commands, admission: null };
+  return {
+    state: { tag: "stopped", attempt, failure: state.failure, availability: state.availability, recovery: state.recovery, ids: state.ids },
+    commands,
+    admission: null,
+  };
 }
 
 /** Ends attempt `attempt` with `cause`, recoverably or fatally. `owed` must already hold every undischarged payload. */
@@ -251,7 +274,11 @@ export function step<C>(state: Session<C>, event: Event<C>): Step<C> {
     const failure: Settlement<C> = { tag: "failure", cause };
     const commands: Command<C>[] = [{ tag: "settleCompletion", gen: state.ids.gen, exit: failure }];
     if (state.ready === "pending") commands.push({ tag: "settleReady", exit: failure });
-    return { state: { tag: "stopped", attempt: state.attempt, failure: cause, availability: state.availability, recovery: state.recovery, ids: state.ids }, commands, admission: null };
+    return {
+      state: { tag: "stopped", attempt: state.attempt, failure: cause, availability: state.availability, recovery: state.recovery, ids: state.ids },
+      commands,
+      admission: null,
+    };
   }
 
   const phase = state.phase;
@@ -260,15 +287,23 @@ export function step<C>(state: Session<C>, event: Event<C>): Step<C> {
       return admit(state, event.payload, event.appliedTo);
     case "tick":
       // A reconcile tick carries no payload. While anything runs, the post-pass traversal already covers it.
-      return phase.tag === "running" || phase.tag === "waiting" ? { ...admit(state, Payload.of("reconcile", false, []), null), admission: null } : unchanged(state);
+      return phase.tag === "running" || phase.tag === "waiting"
+        ? { ...admit(state, Payload.of("reconcile", false, []), null), admission: null }
+        : unchanged(state);
     case "usable":
       if (phase.tag !== "opening" || phase.attempt !== event.attempt) return unchanged(state);
       return unchanged({ ...state, availability: state.availability ?? "minimum-publication" });
     case "freshnessReady": {
       if (phase.tag !== "opening" || phase.attempt !== event.attempt || phase.freshness === "ready") return unchanged(state);
       // Every undischarged payload, not only requests of this opening, must reach freshness before the opening commit.
-      const commands: Command<C>[] = Payload.invalidates(state.owed) ? [{ tag: "invalidate", attempt: phase.attempt, force: state.owed.force, paths: state.owed.paths }] : [];
-      return { state: { ...state, phase: { ...phase, freshness: "ready" }, availability: state.availability ?? "minimum-publication" }, commands, admission: null };
+      const commands: Command<C>[] = Payload.invalidates(state.owed)
+        ? [{ tag: "invalidate", attempt: phase.attempt, force: state.owed.force, paths: state.owed.paths }]
+        : [];
+      return {
+        state: { ...state, phase: { ...phase, freshness: "ready" }, availability: state.availability ?? "minimum-publication" },
+        commands,
+        admission: null,
+      };
     }
     case "openOk": {
       if (phase.tag !== "opening" || phase.attempt !== event.attempt) return unchanged(state);

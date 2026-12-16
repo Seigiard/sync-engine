@@ -7,7 +7,21 @@ import type { FreshnessFailed } from "./freshness.ts";
 import type { OutputOwnershipFailed } from "./ownership.ts";
 import { differences } from "./source-snapshot.ts";
 import type { SourceEntry } from "./source-snapshot.ts";
-import { INITIAL, init, invalidationTarget, Payload, step, view, type Availability, type Command, type Event, type PassAdmission, type PassRequest, type Session, type Settlement } from "./live-machine.ts";
+import {
+  INITIAL,
+  init,
+  invalidationTarget,
+  Payload,
+  step,
+  view,
+  type Availability,
+  type Command,
+  type Event,
+  type PassAdmission,
+  type PassRequest,
+  type Session,
+  type Settlement,
+} from "./live-machine.ts";
 import type { WorkStatus } from "./work.ts";
 
 export type { Availability, PassAdmission, PassRequest } from "./live-machine.ts";
@@ -68,7 +82,9 @@ export interface LiveHandle<W, E> extends LiveSynchronization<W, E> {
  * Owns scan, processing, required publication, follow-up, the periodic timer and the retry of a failed attempt.
  * The handle is usable at once: requests made before the first pass finished combine and run after it.
  */
-export function startLiveSynchronization<W, E, R>(options: LiveOptions<W, E, R>): Effect.Effect<LiveHandle<W, E | FreshnessFailed | OutputOwnershipFailed>, never, R | Scope.Scope> {
+export function startLiveSynchronization<W, E, R>(
+  options: LiveOptions<W, E, R>,
+): Effect.Effect<LiveHandle<W, E | FreshnessFailed | OutputOwnershipFailed>, never, R | Scope.Scope> {
   return startLiveSynchronizationWithHooks(options);
 }
 
@@ -76,7 +92,10 @@ export function startLiveSynchronization<W, E, R>(options: LiveOptions<W, E, R>)
  * Interpreter of `live-machine.ts`. It decides nothing: `dispatch` commits the next session value, then executes the
  * commands, and every activity reports its outcome as exactly one event.
  */
-export function startLiveSynchronizationWithHooks<W, E, R>(options: LiveOptions<W, E, R>, internal: LiveInternalHooks = {}): Effect.Effect<LiveHandle<W, E | FreshnessFailed | OutputOwnershipFailed>, never, R | Scope.Scope> {
+export function startLiveSynchronizationWithHooks<W, E, R>(
+  options: LiveOptions<W, E, R>,
+  internal: LiveInternalHooks = {},
+): Effect.Effect<LiveHandle<W, E | FreshnessFailed | OutputOwnershipFailed>, never, R | Scope.Scope> {
   type Failure = E | FreshnessFailed | ScanFailed | OutputOwnershipFailed;
   interface Attempt {
     readonly scope: Scope.Closeable;
@@ -111,43 +130,52 @@ export function startLiveSynchronizationWithHooks<W, E, R>(options: LiveOptions<
       exit.tag === "success" ? Effect.void : exit.tag === "failure" ? Effect.failCause(exit.cause) : Effect.interrupt;
 
     // Detached fibers carry the session's services; the session finalizers own their interruption.
-    const track = (effect: Effect.Effect<void, never, R | Scope.Scope>): Effect.Effect<Fiber.Fiber<void>> => Effect.gen(function* () {
-      const fiber = yield* Effect.forkDetach(effect.pipe(Effect.provideContext(services)));
-      fibers.add(fiber);
-      fiber.addObserver(() => fibers.delete(fiber));
-      return fiber;
-    });
+    const track = (effect: Effect.Effect<void, never, R | Scope.Scope>): Effect.Effect<Fiber.Fiber<void>> =>
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkDetach(effect.pipe(Effect.provideContext(services)));
+        fibers.add(fiber);
+        fiber.addObserver(() => fibers.delete(fiber));
+        return fiber;
+      });
 
     // Starting activities first and settling Deferreds last means an inline-resumed waiter observes launched work.
-    const execute = (commands: readonly Command<Cause.Cause<Failure>>[]): Effect.Effect<Cause.Cause<E | FreshnessFailed> | null> => Effect.gen(function* () {
-      for (const command of commands) {
-        if (command.tag === "startAttempt") yield* startAttempt(command.attempt);
-        if (command.tag === "startPass") yield* startPass(command.attempt, command.pass);
-        if (command.tag === "closeAttempt") yield* track(closeAttempt(command.attempt, command.cause));
-      }
-      let failure: Cause.Cause<E | FreshnessFailed> | null = null;
-      for (const command of commands) {
-        if (command.tag !== "invalidate") continue;
-        const synchronization = attempts.get(command.attempt)?.opening?.synchronization;
-        if (synchronization === undefined) continue;
-        const exit = yield* Effect.exit(synchronization.submit([], { force: command.force, changedPaths: command.paths }));
-        if (Exit.isFailure(exit)) failure ??= exit.cause;
-      }
-      for (const command of commands) {
-        if (command.tag === "settleCompletion") {
-          Deferred.doneUnsafe(completionFor(command.gen), settlement(command.exit));
-          for (const gen of completions.keys()) if (gen < state.ids.gen) completions.delete(gen);
+    const execute = (commands: readonly Command<Cause.Cause<Failure>>[]): Effect.Effect<Cause.Cause<E | FreshnessFailed> | null> =>
+      Effect.gen(function* () {
+        for (const command of commands) {
+          if (command.tag === "startAttempt") yield* startAttempt(command.attempt);
+          if (command.tag === "startPass") yield* startPass(command.attempt, command.pass);
+          if (command.tag === "closeAttempt") yield* track(closeAttempt(command.attempt, command.cause));
         }
-        if (command.tag === "settleReady") Deferred.doneUnsafe(ready, settlement(command.exit));
-      }
-      return failure;
-    });
+        let failure: Cause.Cause<E | FreshnessFailed> | null = null;
+        for (const command of commands) {
+          if (command.tag !== "invalidate") continue;
+          const synchronization = attempts.get(command.attempt)?.opening?.synchronization;
+          if (synchronization === undefined) continue;
+          const exit = yield* Effect.exit(synchronization.submit([], { force: command.force, changedPaths: command.paths }));
+          if (Exit.isFailure(exit)) failure ??= exit.cause;
+        }
+        for (const command of commands) {
+          if (command.tag === "settleCompletion") {
+            Deferred.doneUnsafe(completionFor(command.gen), settlement(command.exit));
+            for (const gen of completions.keys()) if (gen < state.ids.gen) completions.delete(gen);
+          }
+          if (command.tag === "settleReady") Deferred.doneUnsafe(ready, settlement(command.exit));
+        }
+        return failure;
+      });
 
-    const dispatch = (event: Event<Cause.Cause<Failure>>): Effect.Effect<{ readonly admission: PassAdmission | null; readonly claimed: PassRequest | undefined; readonly failure: Cause.Cause<E | FreshnessFailed> | null }> => Effect.suspend(() => {
-      const next = step(state, event);
-      state = next.state;
-      return execute(next.commands).pipe(Effect.map((failure) => ({ admission: next.admission, claimed: next.claimed, failure })));
-    }).pipe(Effect.uninterruptible);
+    const dispatch = (
+      event: Event<Cause.Cause<Failure>>,
+    ): Effect.Effect<{
+      readonly admission: PassAdmission | null;
+      readonly claimed: PassRequest | undefined;
+      readonly failure: Cause.Cause<E | FreshnessFailed> | null;
+    }> =>
+      Effect.suspend(() => {
+        const next = step(state, event);
+        state = next.state;
+        return execute(next.commands).pipe(Effect.map((failure) => ({ admission: next.admission, claimed: next.claimed, failure })));
+      }).pipe(Effect.uninterruptible);
 
     const report = (event: Event<Cause.Cause<Failure>>): Effect.Effect<void> => dispatch(event).pipe(Effect.asVoid);
 
@@ -161,11 +189,14 @@ export function startLiveSynchronizationWithHooks<W, E, R>(options: LiveOptions<
       body: Effect.Effect<A, X, R>,
       outcome: (exit: Exit.Exit<A, X>) => Effect.Effect<Event<Cause.Cause<Failure>>>,
       fallback: (cause: Cause.Cause<unknown>) => Event<Cause.Cause<Failure>>,
-    ): Effect.Effect<void, never, R> => Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
-      const exit = yield* Effect.exit(restore(body));
-      const event = yield* Effect.exit(outcome(exit));
-      yield* report(Exit.isSuccess(event) ? event.value : fallback(event.cause));
-    }));
+    ): Effect.Effect<void, never, R> =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const exit = yield* Effect.exit(restore(body));
+          const event = yield* Effect.exit(outcome(exit));
+          yield* report(Exit.isSuccess(event) ? event.value : fallback(event.cause));
+        }),
+      );
 
     const opening = (attempt: number, entry: Attempt): Effect.Effect<void, never, R> => {
       let declaredMinimum = false;
@@ -173,19 +204,22 @@ export function startLiveSynchronizationWithHooks<W, E, R>(options: LiveOptions<
         const opening = yield* openSynchronizationInternal({
           ...options,
           // A plan that declares no minimum has published nothing usable when `onMinimum` runs.
-          onMinimum: Effect.suspend(() => declaredMinimum ? report({ tag: "usable", attempt }) : Effect.void).pipe(Effect.andThen(options.onMinimum ?? Effect.void)),
-          declare: (entries) => Effect.gen(function* () {
-            baseline = entries;
-            entry.passes = yield* Scope.fork(entry.scope);
-            const plan = yield* options.declare(entries, INITIAL);
-            declaredMinimum = (plan.minimum?.length ?? 0) > 0;
-            return plan;
-          }),
+          onMinimum: Effect.suspend(() => (declaredMinimum ? report({ tag: "usable", attempt }) : Effect.void)).pipe(
+            Effect.andThen(options.onMinimum ?? Effect.void),
+          ),
+          declare: (entries) =>
+            Effect.gen(function* () {
+              baseline = entries;
+              entry.passes = yield* Scope.fork(entry.scope);
+              const plan = yield* options.declare(entries, INITIAL);
+              declaredMinimum = (plan.minimum?.length ?? 0) > 0;
+              return plan;
+            }),
         }).pipe(Scope.provide(entry.scope));
         entry.opening = opening;
         const { failure } = yield* dispatch({ tag: "freshnessReady", attempt });
         if (failure !== null) return yield* Effect.failCause(failure);
-        yield* (internal.afterOpeningPublication ?? Effect.void);
+        yield* internal.afterOpeningPublication ?? Effect.void;
         yield* opening.commitFreshness;
         // The traversal after the first pass belongs to the open: a change it finds is already due when `ready` settles.
         const afterInitial = yield* scanSource(options.sourcePath, options.includeSource);
@@ -198,41 +232,51 @@ export function startLiveSynchronizationWithHooks<W, E, R>(options: LiveOptions<
       );
     };
 
-    const startAttempt = (attempt: number): Effect.Effect<void> => Effect.gen(function* () {
-      // The machine starts an attempt only after the previous one closed, so older entries hold no resources.
-      for (const key of attempts.keys()) if (key < attempt) attempts.delete(key);
-      const entry: Attempt = { scope: yield* Scope.make() };
-      attempts.set(attempt, entry);
-      entry.activity = yield* track(opening(attempt, entry));
-    });
+    const startAttempt = (attempt: number): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        // The machine starts an attempt only after the previous one closed, so older entries hold no resources.
+        for (const key of attempts.keys()) if (key < attempt) attempts.delete(key);
+        const entry: Attempt = { scope: yield* Scope.make() };
+        attempts.set(attempt, entry);
+        entry.activity = yield* track(opening(attempt, entry));
+      });
 
     const runPass = (attempt: number, pass: number): Effect.Effect<void, never, R> => {
       const entry = attempts.get(attempt)!;
-      return Effect.uninterruptibleMask(() => Effect.gen(function* () {
-        const result = yield* runLaterActivity({
-          baseline,
-          sourcePath: options.sourcePath,
-          includeSource: options.includeSource,
-          passParent: entry.passes!,
-          synchronization: entry.opening!.synchronization,
-          beginFreshnessBatch: entry.opening!.beginFreshnessBatch,
-          commitFreshness: entry.opening!.commitFreshness,
-          claim: (changes) => dispatch({ tag: "passClaim", pass, changes }).pipe(Effect.map(({ claimed }) => claimed)),
-          declare: options.declare,
-        });
-        baseline = result.baseline;
-        if (result.tag === "ok") {
-          yield* report({ tag: "passOk", pass, outcome: result.outcome, changes: result.changes });
-        } else {
-          yield* report({ tag: "passFail", pass, cause: result.cause as Cause.Cause<Failure>, endsAttempt: result.endsAttempt, discharged: result.discharged });
-        }
-      }));
+      return Effect.uninterruptibleMask(() =>
+        Effect.gen(function* () {
+          const result = yield* runLaterActivity({
+            baseline,
+            sourcePath: options.sourcePath,
+            includeSource: options.includeSource,
+            passParent: entry.passes!,
+            synchronization: entry.opening!.synchronization,
+            beginFreshnessBatch: entry.opening!.beginFreshnessBatch,
+            commitFreshness: entry.opening!.commitFreshness,
+            claim: (changes) => dispatch({ tag: "passClaim", pass, changes }).pipe(Effect.map(({ claimed }) => claimed)),
+            declare: options.declare,
+          });
+          baseline = result.baseline;
+          if (result.tag === "ok") {
+            yield* report({ tag: "passOk", pass, outcome: result.outcome, changes: result.changes });
+          } else {
+            yield* report({
+              tag: "passFail",
+              pass,
+              cause: result.cause as Cause.Cause<Failure>,
+              endsAttempt: result.endsAttempt,
+              discharged: result.discharged,
+            });
+          }
+        }),
+      );
     };
 
-    const startPass = (attempt: number, pass: number): Effect.Effect<void> => Effect.gen(function* () {
-      const entry = attempts.get(attempt)!;
-      entry.activity = yield* track(runPass(attempt, pass));
-    });
+    const startPass = (attempt: number, pass: number): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        const entry = attempts.get(attempt)!;
+        entry.activity = yield* track(runPass(attempt, pass));
+      });
 
     const closeAttempt = (attempt: number, cause: Cause.Cause<Failure>): Effect.Effect<void, never, R> => {
       const body = Effect.gen(function* () {
@@ -247,22 +291,27 @@ export function startLiveSynchronizationWithHooks<W, E, R>(options: LiveOptions<
       // A failing finalizer, such as a rejected lease release, still closes the attempt; its cause joins the attempt's.
       const closed = (failure: Cause.Cause<unknown> | null): Event<Cause.Cause<Failure>> =>
         failure === null ? { tag: "attemptClosed", attempt } : { tag: "attemptClosed", attempt, cause: Cause.combine(cause, failure as Cause.Cause<Failure>) };
-      return activity(body, (exit) => Effect.succeed(closed(Exit.isSuccess(exit) ? null : exit.cause)), (failure) => closed(failure));
+      return activity(
+        body,
+        (exit) => Effect.succeed(closed(Exit.isSuccess(exit) ? null : exit.cause)),
+        (failure) => closed(failure),
+      );
     };
 
-    const request = (payload: Payload): Effect.Effect<PassAdmission> => Effect.gen(function* () {
-      // Invalidate before the admission step: a commit after admission then cannot record a read older than the hint.
-      const target = invalidationTarget(state);
-      const synchronization = target === null ? undefined : attempts.get(target)?.opening?.synchronization;
-      let appliedTo: number | null = null;
-      if (synchronization !== undefined && Payload.invalidates(payload)) {
-        const exit = yield* Effect.exit(synchronization.submit([], { force: payload.force, changedPaths: payload.paths }));
-        if (Exit.isSuccess(exit)) appliedTo = target;
-      }
-      yield* (internal.afterRequestInvalidation ?? Effect.void);
-      const { admission } = yield* dispatch({ tag: "request", payload, appliedTo });
-      return admission!;
-    });
+    const request = (payload: Payload): Effect.Effect<PassAdmission> =>
+      Effect.gen(function* () {
+        // Invalidate before the admission step: a commit after admission then cannot record a read older than the hint.
+        const target = invalidationTarget(state);
+        const synchronization = target === null ? undefined : attempts.get(target)?.opening?.synchronization;
+        let appliedTo: number | null = null;
+        if (synchronization !== undefined && Payload.invalidates(payload)) {
+          const exit = yield* Effect.exit(synchronization.submit([], { force: payload.force, changedPaths: payload.paths }));
+          if (Exit.isSuccess(exit)) appliedTo = target;
+        }
+        yield* internal.afterRequestInvalidation ?? Effect.void;
+        const { admission } = yield* dispatch({ tag: "request", payload, appliedTo });
+        return admission!;
+      });
 
     // Finalizers run in reverse: admission stops first, then activities are joined, then attempt scopes release leases.
     // `Scope.close` is idempotent, so a scope its failed attempt already closed is skipped.
@@ -282,15 +331,31 @@ export function startLiveSynchronizationWithHooks<W, E, R>(options: LiveOptions<
       status: Effect.suspend(() => {
         const current = view(state);
         const synchronization = current.work.attempt === null ? undefined : attempts.get(current.work.attempt)?.opening?.synchronization;
-        const work: Effect.Effect<WorkStatus<W>> = synchronization !== undefined ? synchronization.status : Effect.succeed({ state: current.work.fallback, pending: 0, active: null, errors: [] });
-        return work.pipe(Effect.map((work) => ({ state: current.state, pass: current.pass, followUp: current.followUp, failure: current.failure, availability: current.availability, work })));
+        const work: Effect.Effect<WorkStatus<W>> =
+          synchronization !== undefined ? synchronization.status : Effect.succeed({ state: current.work.fallback, pending: 0, active: null, errors: [] });
+        return work.pipe(
+          Effect.map((work) => ({
+            state: current.state,
+            pass: current.pass,
+            followUp: current.followUp,
+            failure: current.failure,
+            availability: current.availability,
+            work,
+          })),
+        );
       }),
     };
   });
 }
 
 /** The first pass finished (or failed while output was usable, with `recovery`) before the session is returned. */
-export function openLiveSynchronization<W, E, R>(options: LiveOptions<W, E, R>): Effect.Effect<LiveSynchronization<W, E | FreshnessFailed | OutputOwnershipFailed>, E | FreshnessFailed | ScanFailed | OutputOwnershipFailed, R | Scope.Scope> {
+export function openLiveSynchronization<W, E, R>(
+  options: LiveOptions<W, E, R>,
+): Effect.Effect<
+  LiveSynchronization<W, E | FreshnessFailed | OutputOwnershipFailed>,
+  E | FreshnessFailed | ScanFailed | OutputOwnershipFailed,
+  R | Scope.Scope
+> {
   return Effect.gen(function* () {
     const handle = yield* startLiveSynchronization(options);
     yield* handle.ready;

@@ -19,30 +19,34 @@ test("regular source paths produce downstream work before final publication", as
 
   try {
     // #when application work writes a result, cascades a dependent write, then publishes
-    await Effect.runPromise(runInitialPass({
-      sourcePath, outputPath,
-      declare: (entries) => Effect.succeed({
-        work: ["prepare"],
-        publish: io(async () => {
-          const downstream = await readFile(join(outputPath, "downstream"), "utf8");
-          await Bun.write(join(outputPath, "published"), `${entries.map((entry) => `${entry.kind}:${entry.path}`).join("\n")}\n${downstream}`);
-        }),
+    await Effect.runPromise(
+      runInitialPass({
+        sourcePath,
+        outputPath,
+        declare: (entries) =>
+          Effect.succeed({
+            work: ["prepare"],
+            publish: io(async () => {
+              const downstream = await readFile(join(outputPath, "downstream"), "utf8");
+              await Bun.write(join(outputPath, "published"), `${entries.map((entry) => `${entry.kind}:${entry.path}`).join("\n")}\n${downstream}`);
+            }),
+          }),
+        handle: (work) =>
+          io(async () => {
+            if (work === "prepare") {
+              await Bun.write(join(outputPath, "prepared"), "Required result");
+
+              return ["dependent"];
+            }
+
+            await Bun.write(join(outputPath, "downstream"), `${await readFile(join(outputPath, "prepared"), "utf8")} exists`);
+
+            return [];
+          }),
       }),
-      handle: (work) => io(async () => {
-        if (work === "prepare") {
-          await Bun.write(join(outputPath, "prepared"), "Required result");
-
-          return ["dependent"];
-        }
-
-        await Bun.write(join(outputPath, "downstream"), `${await readFile(join(outputPath, "prepared"), "utf8")} exists`);
-
-        return [];
-      }),
-    }));
+    );
     // #then the public artifact records only authoritative paths and completed dependencies
-    expect(await readFile(join(outputPath, "published"), "utf8"))
-      .toBe("directory:nested\nfile:nested/document.txt\nRequired result exists");
+    expect(await readFile(join(outputPath, "published"), "utf8")).toBe("directory:nested\nfile:nested/document.txt\nRequired result exists");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -55,7 +59,9 @@ test("a killed output owner does not block a new process from publishing", async
   const outputPath = join(root, "output");
   await mkdir(sourcePath);
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "lease-owner.ts"), outputPath], {
-    stdin: "ignore", stdout: "pipe", stderr: "inherit",
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "inherit",
   });
 
   try {
@@ -66,14 +72,16 @@ test("a killed output owner does not block a new process from publishing", async
     // #when the owner is killed and a new initial pass uses its output tree
     child.kill("SIGKILL");
     const exit = await child.exited;
-    await Effect.runPromise(runInitialPass({
-      sourcePath, outputPath,
-      declare: () => Effect.succeed({ work: [], publish: io(() => Bun.write(join(outputPath, "published"), "Recovered publication")).pipe(Effect.asVoid) }),
-      handle: () => Effect.succeed([]),
-    }));
+    await Effect.runPromise(
+      runInitialPass({
+        sourcePath,
+        outputPath,
+        declare: () => Effect.succeed({ work: [], publish: io(() => Bun.write(join(outputPath, "published"), "Recovered publication")).pipe(Effect.asVoid) }),
+        handle: () => Effect.succeed([]),
+      }),
+    );
     // #then process termination is observed and publication succeeds without wiping output
-    expect({ exit, published: await readFile(join(outputPath, "published"), "utf8") })
-      .toEqual({ exit: 137, published: "Recovered publication" });
+    expect({ exit, published: await readFile(join(outputPath, "published"), "utf8") }).toEqual({ exit: 137, published: "Recovered publication" });
   } finally {
     if (child.exitCode === null) child.kill("SIGKILL");
     await child.exited;
@@ -89,21 +97,33 @@ test("a failed handler retains prior publication and releases ownership for repl
   await mkdir(sourcePath);
   await mkdir(outputPath);
   await Bun.write(join(outputPath, "published"), "Last successful result");
-  const declare = () => Effect.succeed({
-    work: ["prepare"],
-    publish: io(() => Bun.write(join(outputPath, "published"), "Replacement")).pipe(Effect.asVoid),
-  });
+  const declare = () =>
+    Effect.succeed({
+      work: ["prepare"],
+      publish: io(() => Bun.write(join(outputPath, "published"), "Replacement")).pipe(Effect.asVoid),
+    });
 
   try {
     // #when preparation fails, and a new initial pass retries after that failure
-    const failure = await Effect.runPromise(runInitialPass({
-      sourcePath, outputPath, declare, handle: () => Effect.fail(new Error("Cannot prepare")),
-    }).pipe(Effect.as("unexpected success"), Effect.catch((error) => Effect.succeed(error.message))));
+    const failure = await Effect.runPromise(
+      runInitialPass({
+        sourcePath,
+        outputPath,
+        declare,
+        handle: () => Effect.fail(new Error("Cannot prepare")),
+      }).pipe(
+        Effect.as("unexpected success"),
+        Effect.catch((error) => Effect.succeed(error.message)),
+      ),
+    );
     const retained = await readFile(join(outputPath, "published"), "utf8");
     await Effect.runPromise(runInitialPass({ sourcePath, outputPath, declare, handle: () => Effect.succeed([]) }));
     // #then the failure is observable, retention precedes successful replay
-    expect({ failure, retained, replay: await readFile(join(outputPath, "published"), "utf8") })
-      .toEqual({ failure: "Cannot prepare", retained: "Last successful result", replay: "Replacement" });
+    expect({ failure, retained, replay: await readFile(join(outputPath, "published"), "utf8") }).toEqual({
+      failure: "Cannot prepare",
+      retained: "Last successful result",
+      replay: "Replacement",
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -118,14 +138,22 @@ test("a missing source fails instead of publishing an empty replacement", async 
 
   try {
     // #when the engine scans the absent root
-    const outcome = await Effect.runPromise(runInitialPass({
-      sourcePath: join(root, "absent"), outputPath,
-      declare: () => Effect.succeed({ work: [], publish: io(() => Bun.write(join(outputPath, "published"), "Empty")).pipe(Effect.asVoid) }),
-      handle: () => Effect.succeed([]),
-    }).pipe(Effect.as("success"), Effect.catchTag("ScanFailed", () => Effect.succeed("read failure"))));
+    const outcome = await Effect.runPromise(
+      runInitialPass({
+        sourcePath: join(root, "absent"),
+        outputPath,
+        declare: () => Effect.succeed({ work: [], publish: io(() => Bun.write(join(outputPath, "published"), "Empty")).pipe(Effect.asVoid) }),
+        handle: () => Effect.succeed([]),
+      }).pipe(
+        Effect.as("success"),
+        Effect.catchTag("ScanFailed", () => Effect.succeed("read failure")),
+      ),
+    );
     // #then the published representation is unchanged
-    expect({ outcome, published: await readFile(join(outputPath, "published"), "utf8") })
-      .toEqual({ outcome: "read failure", published: "Last successful result" });
+    expect({ outcome, published: await readFile(join(outputPath, "published"), "utf8") }).toEqual({
+      outcome: "read failure",
+      published: "Last successful result",
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -139,14 +167,19 @@ test("an output inside the source is rejected before creating directories", asyn
 
   try {
     // #when an application attempts to use that output
-    const outcome = await Effect.runPromise(runInitialPass({
-      sourcePath, outputPath: join(sourcePath, "new", "output"),
-      declare: () => Effect.succeed({ work: [], publish: Effect.void }),
-      handle: () => Effect.succeed([]),
-    }).pipe(Effect.as("success"), Effect.catchTag("OutputOwnershipFailed", () => Effect.succeed("invalid output"))));
+    const outcome = await Effect.runPromise(
+      runInitialPass({
+        sourcePath,
+        outputPath: join(sourcePath, "new", "output"),
+        declare: () => Effect.succeed({ work: [], publish: Effect.void }),
+        handle: () => Effect.succeed([]),
+      }).pipe(
+        Effect.as("success"),
+        Effect.catchTag("OutputOwnershipFailed", () => Effect.succeed("invalid output")),
+      ),
+    );
     // #then the source tree is still empty
-    expect({ outcome, sourceEntries: await readdir(sourcePath) })
-      .toEqual({ outcome: "invalid output", sourceEntries: [] });
+    expect({ outcome, sourceEntries: await readdir(sourcePath) }).toEqual({ outcome: "invalid output", sourceEntries: [] });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -166,26 +199,36 @@ test("handlers remove declared obsolete projections during initial and later ses
   const removed: { readonly work: string; readonly value: boolean }[] = [];
   try {
     // #when the same handler receives work during opening and after opening returns
-    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-      const session = yield* openSynchronization({
-        sourcePath, outputPath,
-        declare: () => Effect.succeed({ work: ["initial"], publish: Effect.void }),
-        handle: (work: string, cleanup?: BoundCleanup) =>
-          (cleanup?.([`obsolete-${work}`]) ?? Effect.succeed(false)).pipe(Effect.map((value) => {
-            removed.push({ work, value });
-            return [];
-          })),
-      });
-      yield* session.submit(["later"]);
-      yield* session.awaitCompletion;
-    })));
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const session = yield* openSynchronization({
+            sourcePath,
+            outputPath,
+            declare: () => Effect.succeed({ work: ["initial"], publish: Effect.void }),
+            handle: (work: string, cleanup?: BoundCleanup) =>
+              (cleanup?.([`obsolete-${work}`]) ?? Effect.succeed(false)).pipe(
+                Effect.map((value) => {
+                  removed.push({ work, value });
+                  return [];
+                }),
+              ),
+          });
+          yield* session.submit(["later"]);
+          yield* session.awaitCompletion;
+        }),
+      ),
+    );
     // #then the public handler capability removes exactly its declared obsolete paths in both phases
     expect({
       removed,
       initialExists: await Bun.file(initialOutput).exists(),
       laterExists: await Bun.file(laterOutput).exists(),
     }).toEqual({
-      removed: [{ work: "initial", value: true }, { work: "later", value: true }],
+      removed: [
+        { work: "initial", value: true },
+        { work: "later", value: true },
+      ],
       initialExists: false,
       laterExists: false,
     });
@@ -211,24 +254,36 @@ test("captured cleanup rejects after successful and failed opening scopes withou
   let afterFailedScope: BoundCleanup | undefined;
   try {
     // #when each captured operation is called only after its owning scope has closed
-    await Effect.runPromise(Effect.scoped(openSynchronization({
-      sourcePath, outputPath: successfulOutputPath,
-      declare: () => Effect.succeed({ work: ["capture"], publish: Effect.void }),
-      handle: (_work: string, cleanup?: BoundCleanup) => Effect.sync(() => {
-        afterSuccessfulScope = cleanup;
-        return [];
-      }),
-    })));
-    const failedOpening = await Effect.runPromiseExit(Effect.scoped(openSynchronization({
-      sourcePath, outputPath: failedOutputPath,
-      declare: () => Effect.succeed({ work: ["capture", "fail"], publish: Effect.void }),
-      handle: (work: string, cleanup?: BoundCleanup) => work === "capture"
-        ? Effect.sync(() => {
-          afterFailedScope = cleanup;
-          return [];
-        })
-        : Effect.fail(new Error("Opening failed after capture")),
-    })));
+    await Effect.runPromise(
+      Effect.scoped(
+        openSynchronization({
+          sourcePath,
+          outputPath: successfulOutputPath,
+          declare: () => Effect.succeed({ work: ["capture"], publish: Effect.void }),
+          handle: (_work: string, cleanup?: BoundCleanup) =>
+            Effect.sync(() => {
+              afterSuccessfulScope = cleanup;
+              return [];
+            }),
+        }),
+      ),
+    );
+    const failedOpening = await Effect.runPromiseExit(
+      Effect.scoped(
+        openSynchronization({
+          sourcePath,
+          outputPath: failedOutputPath,
+          declare: () => Effect.succeed({ work: ["capture", "fail"], publish: Effect.void }),
+          handle: (work: string, cleanup?: BoundCleanup) =>
+            work === "capture"
+              ? Effect.sync(() => {
+                  afterFailedScope = cleanup;
+                  return [];
+                })
+              : Effect.fail(new Error("Opening failed after capture")),
+        }),
+      ),
+    );
     const successfulCall = await Effect.runPromiseExit(afterSuccessfulScope?.(["obsolete"]) ?? Effect.succeed(false));
     const failedCall = await Effect.runPromiseExit(afterFailedScope?.(["obsolete"]) ?? Effect.succeed(false));
     // #then owner-scope lifetime, not captured function identity, prevents later removal

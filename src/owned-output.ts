@@ -11,11 +11,7 @@ export interface OwnedOutput extends OutputIdentity {
   readonly close: Effect.Effect<void>;
 }
 
-export function openOwnedOutput(
-  sourcePath: string,
-  outputPath: string,
-  statePath?: string,
-): Effect.Effect<OwnedOutput, OutputOwnershipFailed, Scope.Scope> {
+export function openOwnedOutput(sourcePath: string, outputPath: string, statePath?: string): Effect.Effect<OwnedOutput, OutputOwnershipFailed, Scope.Scope> {
   return Effect.gen(function* () {
     const identity = yield* resolveOutputIdentity(outputPath, statePath);
     yield* Effect.tryPromise({
@@ -34,24 +30,27 @@ export function openOwnedOutput(
     Deferred.doneUnsafe(idle, Effect.void);
 
     const admit = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-      Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
-        if (closed) return yield* Effect.interrupt;
-        if (inFlight === 0) idle = Deferred.makeUnsafe<void>();
-        inFlight += 1;
-        const exit = yield* Effect.exit(restore(effect));
-        inFlight -= 1;
-        if (inFlight === 0) Deferred.doneUnsafe(idle, Effect.void);
-        if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause);
-        return exit.value;
-      }));
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          if (closed) return yield* Effect.interrupt;
+          if (inFlight === 0) idle = Deferred.makeUnsafe<void>();
+          inFlight += 1;
+          const exit = yield* Effect.exit(restore(effect));
+          inFlight -= 1;
+          if (inFlight === 0) Deferred.doneUnsafe(idle, Effect.void);
+          if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause);
+          return exit.value;
+        }),
+      );
 
-    const check = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-      Effect.suspend(() => closed ? Effect.interrupt : effect);
+    const check = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> => Effect.suspend(() => (closed ? Effect.interrupt : effect));
 
-    const close = Effect.uninterruptible(Effect.gen(function* () {
-      closed = true;
-      yield* Deferred.await(idle);
-    }));
+    const close = Effect.uninterruptible(
+      Effect.gen(function* () {
+        closed = true;
+        yield* Deferred.await(idle);
+      }),
+    );
 
     const cleanup: OutputCleanup = (outputs) => admit(removeBoundOutputs(identity.outputPath, identity.statePath, outputs));
     return { ...identity, admit, check, cleanup, close };

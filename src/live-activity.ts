@@ -24,18 +24,18 @@ export interface LaterActivityOptions<W, E, R> {
  */
 export type LaterActivityResult<E> =
   | {
-    readonly tag: "ok";
-    readonly outcome: "complete" | "complete-with-errors";
-    readonly baseline: readonly SourceEntry[];
-    readonly changes: readonly string[];
-  }
+      readonly tag: "ok";
+      readonly outcome: "complete" | "complete-with-errors";
+      readonly baseline: readonly SourceEntry[];
+      readonly changes: readonly string[];
+    }
   | {
-    readonly tag: "fail";
-    readonly cause: Cause.Cause<E | FreshnessFailed | ScanFailed>;
-    readonly endsAttempt: boolean;
-    readonly discharged: boolean;
-    readonly baseline: readonly SourceEntry[];
-  };
+      readonly tag: "fail";
+      readonly cause: Cause.Cause<E | FreshnessFailed | ScanFailed>;
+      readonly endsAttempt: boolean;
+      readonly discharged: boolean;
+      readonly baseline: readonly SourceEntry[];
+    };
 
 export function runLaterActivity<W, E, R>(options: LaterActivityOptions<W, E, R>): Effect.Effect<LaterActivityResult<E>, never, R> {
   return Effect.gen(function* () {
@@ -55,7 +55,7 @@ export function runLaterActivity<W, E, R>(options: LaterActivityOptions<W, E, R>
       yield* options.commitFreshness;
       committed = true;
       baseline = entries;
-      const outcome = (yield* options.synchronization.status).state === "complete-with-errors" ? "complete-with-errors" as const : "complete" as const;
+      const outcome = (yield* options.synchronization.status).state === "complete-with-errors" ? ("complete-with-errors" as const) : ("complete" as const);
       const after = yield* scanSource(options.sourcePath, options.includeSource);
       return { outcome, changes: differences(entries, after) };
     });

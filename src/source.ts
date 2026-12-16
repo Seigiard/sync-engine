@@ -21,9 +21,7 @@ export interface SourceFileSystem {
 
 export const nativeSourceFileSystem: SourceFileSystem = { lstat, readdir };
 
-export type SourceObservation =
-  | { readonly state: "present"; readonly entry: SourceEntry }
-  | { readonly state: "absent" };
+export type SourceObservation = { readonly state: "present"; readonly entry: SourceEntry } | { readonly state: "absent" };
 
 export class SourceObservationFailed extends Data.TaggedError("SourceObservationFailed")<{
   readonly path: string;
@@ -49,7 +47,7 @@ function confinedPath(root: string, path: string, allowRoot = false): string {
 }
 
 const isMissing = (cause: unknown) => cause instanceof Error && "code" in cause && cause.code === "ENOENT";
-const message = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
+const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 const unsupportedPathMarker = Symbol("unsupported-source-path");
 const unsupportedSourcePath = () => {
   const cause = new Error("Unsupported source path");
@@ -57,12 +55,13 @@ const unsupportedSourcePath = () => {
   return cause;
 };
 const isUnsupportedSourcePath = (cause: unknown) => cause instanceof Error && Object.hasOwn(cause, unsupportedPathMarker);
-const observationFailure = (path: string, cause: unknown) => new SourceObservationFailed({
-  path,
-  cause,
-  message: message(cause),
-  ...(isUnsupportedSourcePath(cause) ? { reason: "unsupported-path" as const } : {}),
-});
+const observationFailure = (path: string, cause: unknown) =>
+  new SourceObservationFailed({
+    path,
+    cause,
+    message: message(cause),
+    ...(isUnsupportedSourcePath(cause) ? { reason: "unsupported-path" as const } : {}),
+  });
 
 async function validatedOutputPaths(outputPath: string, statePath: string | undefined, outputs: readonly string[]): Promise<string[]> {
   const root = await realpath(outputPath);
@@ -102,7 +101,11 @@ export function removeBoundOutputs(outputPath: string, statePath: string, output
 }
 
 /** Confirm ancestors and root authority; a missing/unreadable root never means mass deletion. */
-export function observeSourcePath(sourcePath: string, path: string, fs: SourceFileSystem = nativeSourceFileSystem): Effect.Effect<SourceObservation, SourceObservationFailed> {
+export function observeSourcePath(
+  sourcePath: string,
+  path: string,
+  fs: SourceFileSystem = nativeSourceFileSystem,
+): Effect.Effect<SourceObservation, SourceObservationFailed> {
   return Effect.tryPromise({
     try: async (): Promise<SourceObservation> => {
       const target = confinedPath(sourcePath, path, true);
@@ -134,21 +137,31 @@ export function observeSourcePath(sourcePath: string, path: string, fs: SourceFi
           return { state: "absent" };
         }
       }
-      return { state: "present", entry: { path: relative(root, target), kind: info.isDirectory() ? "directory" : "file", size: info.size, mtimeMs: info.mtimeMs } };
+      return {
+        state: "present",
+        entry: { path: relative(root, target), kind: info.isDirectory() ? "directory" : "file", size: info.size, mtimeMs: info.mtimeMs },
+      };
     },
     catch: (cause) => observationFailure(join(sourcePath, path), cause),
   }).pipe(Effect.uninterruptible);
 }
 
 /** Read errors stay failures, including ENOENT after a prior successful observation. */
-export function readSourceDirectory(sourcePath: string, path: string, fs: SourceFileSystem = nativeSourceFileSystem): Effect.Effect<readonly string[], SourceObservationFailed> {
-  return observeSourcePath(sourcePath, path, fs).pipe(Effect.flatMap((observation) => {
-    if (observation.state === "absent" || observation.entry.kind !== "directory") return Effect.fail(observationFailure(join(sourcePath, path), "Not an observable source directory"));
-    return Effect.tryPromise({
-      try: () => fs.readdir(join(sourcePath, path)),
-      catch: (cause) => observationFailure(join(sourcePath, path), cause),
-    }).pipe(Effect.uninterruptible);
-  }));
+export function readSourceDirectory(
+  sourcePath: string,
+  path: string,
+  fs: SourceFileSystem = nativeSourceFileSystem,
+): Effect.Effect<readonly string[], SourceObservationFailed> {
+  return observeSourcePath(sourcePath, path, fs).pipe(
+    Effect.flatMap((observation) => {
+      if (observation.state === "absent" || observation.entry.kind !== "directory")
+        return Effect.fail(observationFailure(join(sourcePath, path), "Not an observable source directory"));
+      return Effect.tryPromise({
+        try: () => fs.readdir(join(sourcePath, path)),
+        catch: (cause) => observationFailure(join(sourcePath, path), cause),
+      }).pipe(Effect.uninterruptible);
+    }),
+  );
 }
 
 export interface AssociatedOutputs {
@@ -161,7 +174,10 @@ export interface AssociatedOutputs {
 }
 
 /** Stale hints do nothing. Validate the whole declaration before removing any output. */
-export function removeAssociatedOutputs(options: AssociatedOutputs, fs: SourceFileSystem = nativeSourceFileSystem): Effect.Effect<boolean, SourceObservationFailed | OutputCleanupFailed> {
+export function removeAssociatedOutputs(
+  options: AssociatedOutputs,
+  fs: SourceFileSystem = nativeSourceFileSystem,
+): Effect.Effect<boolean, SourceObservationFailed | OutputCleanupFailed> {
   return Effect.gen(function* () {
     const observation = yield* observeSourcePath(options.sourcePath, options.sourceRelativePath, fs);
     if (observation.state === "present") return false;
