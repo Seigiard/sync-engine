@@ -4,6 +4,9 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Vulnerability advisories change without a commit here, so the full check also runs weekly.
+  schedule:
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
@@ -19,7 +22,11 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          # betterleaks scans the full history.
+          fetch-depth: 0
           persist-credentials: false
-      # The image pins Bun and ships util-linux flock, the same environment as a local Docker run.
-      - run: docker compose -f docker-compose.test.yml run --rm --build engine-test bun run check:pure-modules
-      - run: docker compose -f docker-compose.test.yml run --rm --build engine-test
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.6
+      # The test image pins Bun and ships util-linux flock; the scanners come from mise.toml.
+      - run: mise run check

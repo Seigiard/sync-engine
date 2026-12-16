@@ -7,7 +7,9 @@ Use this procedure to configure npm publication or release a version. The packag
 First merge `.github/workflows/publish.yml` into `main`. Then, as a package maintainer:
 
 1. Enable 2FA on the npm account used to approve releases.
+
 2. Open [the package settings](https://www.npmjs.com/package/@seigiard/sync-engine/access), then **Trusted publishing** → **Add trusted publisher** → **GitHub Actions**.
+
 3. Enter these case-sensitive values:
 
    | Field | Value |
@@ -19,6 +21,7 @@ First merge `.github/workflows/publish.yml` into `main`. Then, as a package main
    | Allowed actions | Allow `npm stage publish`; disable direct `npm publish` |
 
 4. Restrict release-tag creation and changes to release maintainers through GitHub tag rulesets.
+
 5. After the first successful staged submission confirms the connection, set **Publishing access** to **Require two-factor authentication and disallow tokens**. Revoke obsolete npm write tokens.
 
 These settings require maintainer account access; the workflow does not create them. It uses OIDC without an npm secret or GitHub environment. **Setup is verified when a candidate appears in npm's Staged Packages through this workflow.** Saving the publisher form alone does not validate the connection.
@@ -26,6 +29,7 @@ These settings require maintainer account access; the workflow does not create t
 ## Release a version
 
 1. Update `package.json` to the intended stable version and merge it into `main` with the release changes.
+
 2. From that commit, create and push the matching tag, for example `v0.5.6`. The workflow requires the version to match the tag and the commit to belong to `main`.
 
    ```sh
@@ -34,7 +38,9 @@ These settings require maintainer account access; the workflow does not create t
    ```
 
 3. Wait for both jobs in the `publish` workflow to succeed. The workflow summary records the verified archive inventory, commit and hashes.
+
 4. In npm's **Staged Packages**, inspect the candidate against the intended commit and archive hash. Approve the matching candidate with 2FA; reject an incorrect candidate. Staging alone does not make the version available to consumers.
+
 5. Check the published version with `npm view @seigiard/sync-engine@0.5.6 version dist.integrity --json`, using the version you released. **Release is complete when the version is available and its integrity matches the verified archive.**
 
 For content inspection, `npm stage list`, `npm stage view`, and `npm stage download` use your interactive npm account. See the [staged publishing instructions](https://docs.npmjs.com/staged-publishing/) for commands and runtime requirements. Runtime versions and Action SHAs are pinned in `.github/workflows/publish.yml`.

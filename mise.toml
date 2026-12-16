@@ -1,0 +1,31 @@
+# Tools outside npm, pinned for developers, hooks and CI alike.
+# npm tools (oxlint, fallow, typescript) stay pinned in package.json and run inside the test image.
+[tools]
+bun = "1.4.2"
+betterleaks = "1.10.1"
+osv-scanner = "2.7.1"
+jactionlint = "2.7.2"
+typos = "1.53.0"
+rumdl = "0.4.2"
+hadolint = "2.16.1"
+"github:agent-sh/agnix" = "0.66.1"
+
+[tasks.check]
+description = "Every check: the Linux test image suite and the repository scanners"
+depends = ["check:suite", "check:repo"]
+
+[tasks."check:suite"]
+description = "Lint, types, dead code, pure modules and tests inside the Linux test image"
+run = "docker compose -f docker-compose.test.yml run --rm --build engine-test"
+
+[tasks."check:repo"]
+description = "Secrets, vulnerabilities, workflows, spelling, Markdown, Dockerfile and agent files"
+run = [
+  "betterleaks git --no-banner --redact .",
+  "osv-scanner scan source --recursive .",
+  "jactionlint",
+  "typos",
+  "rumdl check .",
+  "hadolint Dockerfile",
+  "agnix --strict .",
+]
