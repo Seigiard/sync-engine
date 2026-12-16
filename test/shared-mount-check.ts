@@ -1,6 +1,5 @@
 import { strict as assert } from "node:assert";
-import { resolve } from "node:path";
-import { Array as Arr, Clock, Config, Console, Effect, Schema, String as Str } from "effect";
+import { Array as Arr, Clock, Config, Console, Effect, Path, Schema, String as Str } from "effect";
 
 import { TestFailure } from "./test-failure.ts";
 
@@ -8,8 +7,6 @@ import { TestFailure } from "./test-failure.ts";
 const project = Effect.runSync(Config.String("COMPOSE_PROJECT_NAME").pipe(Config.withDefault("opds49-52")));
 const identity = `${project}-lease-${process.pid}`;
 const image = `${project}-engine-test`;
-const source = resolve(import.meta.dir, "../src");
-const mounts = ["--mount", `type=volume,src=${identity},dst=/derived`, "--mount", `type=bind,src=${source},dst=/app/src,readonly`];
 
 const io = <A>(run: () => Promise<A>) =>
   Effect.tryPromise({ try: run, catch: (cause) => TestFailure.make({ message: String(cause) }) }).pipe(Effect.uninterruptible);
@@ -31,18 +28,22 @@ function successful(args: string[]) {
 
 const Snapshot = Schema.Struct({ state: Schema.String, inode: Schema.Finite, saved: Schema.String });
 
-const imports = `import { Console, Effect, Exit } from "effect"; import { stat, symlink } from "node:fs/promises"; import { acquireOutputTree, engineStatePath } from "/app/src/index.ts";`;
+const imports = `import { Console, Effect, Exit, FileSystem, Option } from "effect"; import { BunFileSystem } from "@effect/platform-bun"; import { acquireOutputTree, engineStatePath } from "/app/src/index.ts";`;
 const holder = `${imports}
 await Effect.runPromise(Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
   const release = yield* acquireOutputTree("/derived", "/derived/.sync-engine");
-  yield* Effect.promise(() => Bun.write("/derived/.sync-engine/saved", "Persistent engine state"));
+  yield* fs.writeFileString("/derived/.sync-engine/saved", "Persistent engine state");
   yield* Console.log("LEASE_HELD");
-  while (!(yield* Effect.promise(() => Bun.file("/derived/release").exists()))) yield* Effect.sleep("50 millis");
+  while (!(yield* fs.exists("/derived/release"))) yield* Effect.sleep("50 millis");
   yield* Effect.promise(release);
   yield* Console.log("LEASE_RELEASED");
-}));`;
+}).pipe(Effect.provide(BunFileSystem.layer)));`;
 
 const main = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  const source = path.resolve(import.meta.dir, "../src");
+  const mounts = ["--mount", `type=volume,src=${identity},dst=/derived`, "--mount", `type=bind,src=${source},dst=/app/src,readonly`];
   // #given one volume and an actual Linux owner whose stdin retains the flock child
   yield* successful(["docker", "volume", "create", identity]);
   yield* successful(["docker", "run", "-d", "--name", identity, "--label", `com.docker.compose.project=${project}`, ...mounts, image, "bun", "-e", holder]);
@@ -69,18 +70,19 @@ const main = Effect.gen(function* () {
     "-e",
     `${imports}
 await Effect.runPromise(Effect.gen(function* () {
-  yield* Effect.promise(() => symlink("/derived", "/alias"));
+  const fs = yield* FileSystem.FileSystem;
+  yield* fs.symlink("/derived", "/alias");
   const state = yield* engineStatePath("/alias", "/alias/.sync-engine");
-  const inode = (yield* Effect.promise(() => stat(state + "/lock"))).ino;
+  const inode = Option.getOrThrow((yield* fs.stat(state + "/lock")).ino);
   const exit = yield* Effect.exit(acquireOutputTree("/alias", "/alias/.sync-engine"));
   if (Exit.isSuccess(exit)) {
     yield* Effect.promise(exit.value);
     yield* Effect.sync(() => process.exit(2));
   }
-  const saved = yield* Effect.promise(() => Bun.file(state + "/saved").text());
+  const saved = yield* fs.readFileString(state + "/saved");
   yield* Console.log(JSON.stringify({ state, inode, saved }));
   yield* Effect.sync(() => process.exit(73));
-}));`,
+}).pipe(Effect.provide(BunFileSystem.layer)));`,
   ]);
   yield* Effect.sync(() => assert.equal(contender.code, 73, contender.stderr));
   const before = yield* io(() => Schema.decodePromise(Schema.fromJsonString(Snapshot))(contender.stdout));
@@ -95,7 +97,7 @@ await Effect.runPromise(Effect.gen(function* () {
     identity,
     "bun",
     "-e",
-    'import { Effect } from "effect"; await Effect.runPromise(Effect.promise(() => Bun.write("/derived/release", "release"))) ',
+    `import { Effect, FileSystem } from "effect"; import { BunFileSystem } from "@effect/platform-bun"; await Effect.runPromise(Effect.gen(function* () { const fs = yield* FileSystem.FileSystem; yield* fs.writeFileString("/derived/release", "release") }).pipe(Effect.provide(BunFileSystem.layer)))`,
   ]);
   const exited = yield* successful(["docker", "wait", identity]);
   yield* Effect.sync(() => assert.equal(exited, "0"));
@@ -109,14 +111,15 @@ await Effect.runPromise(Effect.gen(function* () {
     "-e",
     `${imports}
 await Effect.runPromise(Effect.gen(function* () {
-  yield* Effect.promise(() => symlink("/derived", "/alias"));
+  const fs = yield* FileSystem.FileSystem;
+  yield* fs.symlink("/derived", "/alias");
   const release = yield* acquireOutputTree("/alias", "/alias/.sync-engine");
   const state = yield* engineStatePath("/alias", "/alias/.sync-engine");
-  const inode = (yield* Effect.promise(() => stat(state + "/lock"))).ino;
-  const saved = yield* Effect.promise(() => Bun.file(state + "/saved").text());
+  const inode = Option.getOrThrow((yield* fs.stat(state + "/lock")).ino);
+  const saved = yield* fs.readFileString(state + "/saved");
   yield* Console.log(JSON.stringify({ state, inode, saved }));
   yield* Effect.promise(release);
-}));`,
+}).pipe(Effect.provide(BunFileSystem.layer)));`,
   ]);
   // #then a recreated container acquires the same inode and retains state bytes on that mount
   const decodedAfter = yield* io(() => Schema.decodePromise(Schema.fromJsonString(Schema.Unknown))(after));
@@ -131,11 +134,11 @@ const cleanup = Effect.gen(function* () {
     identity,
     "bun",
     "-e",
-    'import { Effect } from "effect"; await Effect.runPromise(Effect.promise(() => Bun.write("/derived/release", "release"))) ',
+    `import { Effect, FileSystem } from "effect"; import { BunFileSystem } from "@effect/platform-bun"; await Effect.runPromise(Effect.gen(function* () { const fs = yield* FileSystem.FileSystem; yield* fs.writeFileString("/derived/release", "release") }).pipe(Effect.provide(BunFileSystem.layer)))`,
   ]);
   yield* command(["docker", "stop", "-t", "10", identity]);
   yield* command(["docker", "rm", identity]);
   yield* successful(["docker", "volume", "rm", identity]);
 });
 
-await Effect.runPromise(main.pipe(Effect.ensuring(cleanup.pipe(Effect.orDie))));
+await Effect.runPromise(main.pipe(Effect.ensuring(cleanup.pipe(Effect.orDie)), Effect.provide(Path.layer)));
