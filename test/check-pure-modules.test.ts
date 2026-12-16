@@ -1,40 +1,33 @@
 import { expect, test } from "bun:test";
 import { Effect, String as Str } from "effect";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
 import { TestFailure } from "./test-failure.ts";
+import { runWithTestPlatform, testPlatform } from "./platform.ts";
 
-const root = resolve(import.meta.dir, "..");
-const fixtureDirectory = join(import.meta.dir, "fixtures", "pure-modules");
 const pureModules = ["src/live-machine.ts", "src/source-snapshot.ts", "src/freshness-codec.ts"] as const;
 
 type PureModule = (typeof pureModules)[number];
 
-interface CheckResult {
-  readonly exitCode: number;
-  readonly stderr: string;
-  readonly stdout: string;
-}
-
 const io = <A>(run: () => Promise<A>) =>
   Effect.tryPromise({ try: run, catch: (cause) => TestFailure.make({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 
-function checkFixture(module: PureModule, fixture: string): Effect.Effect<CheckResult, TestFailure> {
+function checkFixture(module: PureModule, fixture: string) {
   return Effect.gen(function* () {
-    const temporaryRoot = yield* Effect.acquireRelease(
-      io(() => mkdtemp(join(tmpdir(), "sync-engine-pure-modules-"))),
-      (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+    const { fs, path } = yield* testPlatform;
+    const root = path.resolve(import.meta.dir, "..");
+    const fixtureDirectory = path.join(import.meta.dir, "fixtures", "pure-modules");
+    const temporaryRoot = yield* Effect.acquireRelease(fs.makeTempDirectory({ prefix: "sync-engine-pure-modules-" }), (directory) =>
+      fs.remove(directory, { recursive: true, force: true }).pipe(Effect.orDie),
     );
-    const checkerPath = join(temporaryRoot, "scripts", "check-pure-modules.ts");
-    const source = yield* io(() => readFile(join(fixtureDirectory, fixture), "utf8"));
-    yield* io(() => mkdir(dirname(checkerPath), { recursive: true }));
-    yield* io(() => cp(join(root, "scripts", "check-pure-modules.ts"), checkerPath));
+    const checkerPath = path.join(temporaryRoot, "scripts", "check-pure-modules.ts");
+    const source = yield* fs.readFileString(path.join(fixtureDirectory, fixture), "utf8");
+    yield* fs.makeDirectory(path.dirname(checkerPath), { recursive: true });
+    yield* fs.makeDirectory(path.join(temporaryRoot, "src"), { recursive: true });
+    yield* fs.copyFile(path.join(root, "scripts", "check-pure-modules.ts"), checkerPath);
     // The checker imports effect; the copy resolves it from the repository instead of auto-installing it.
-    yield* io(() => symlink(join(root, "node_modules"), join(temporaryRoot, "node_modules")));
+    yield* fs.symlink(path.join(root, "node_modules"), path.join(temporaryRoot, "node_modules"));
     for (const pureModule of pureModules) {
-      const fixtureSource = pureModule === module ? source : yield* io(() => readFile(join(fixtureDirectory, "empty.ts"), "utf8"));
-      yield* io(() => Bun.write(join(temporaryRoot, pureModule), fixtureSource));
+      const fixtureSource = pureModule === module ? source : yield* fs.readFileString(path.join(fixtureDirectory, "empty.ts"), "utf8");
+      yield* fs.writeFileString(path.join(temporaryRoot, pureModule), fixtureSource);
     }
     const child = Bun.spawn([process.execPath, "scripts/check-pure-modules.ts"], {
       cwd: temporaryRoot,
@@ -51,7 +44,7 @@ function checkFixture(module: PureModule, fixture: string): Effect.Effect<CheckR
 
 for (const module of pureModules) {
   test(`${module} rejects a multiline runtime import`, () =>
-    Effect.runPromise(
+    runWithTestPlatform(
       Effect.gen(function* () {
         // #given an independent multiline runtime-import source fixture in a protected module
         const result = yield* checkFixture(module, "multiline-runtime-import.ts");
@@ -70,7 +63,7 @@ for (const module of pureModules) {
     ));
 
   test(`${module} rejects a multiline runtime re-export`, () =>
-    Effect.runPromise(
+    runWithTestPlatform(
       Effect.gen(function* () {
         // #given an independent multiline runtime-re-export source fixture in a protected module
         const result = yield* checkFixture(module, "multiline-runtime-export.ts");
@@ -90,7 +83,7 @@ for (const module of pureModules) {
 }
 
 test("the checker preserves static import rejection", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given an independent one-line runtime-import source fixture in a protected module
       const result = yield* checkFixture("src/live-machine.ts", "runtime-import.ts");
@@ -109,7 +102,7 @@ test("the checker preserves static import rejection", () =>
   ));
 
 test("the checker preserves dynamic import rejection", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given an independent dynamic-import source fixture in a protected module
       const result = yield* checkFixture("src/live-machine.ts", "dynamic-import.ts");
@@ -128,7 +121,7 @@ test("the checker preserves dynamic import rejection", () =>
   ));
 
 test("the checker preserves require rejection", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given an independent require-call source fixture in a protected module
       const result = yield* checkFixture("src/live-machine.ts", "require.ts");
@@ -147,7 +140,7 @@ test("the checker preserves require rejection", () =>
   ));
 
 test("the checker accepts a type-only import", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given an independent type-only source fixture in a protected module
       const result = yield* checkFixture("src/live-machine.ts", "type-only-import.ts");
@@ -162,7 +155,7 @@ test("the checker accepts a type-only import", () =>
   ));
 
 test("the checker accepts an allowed pure relative import", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given an independent allowed-relative-import source fixture in a protected module
       const result = yield* checkFixture("src/live-machine.ts", "allowed-pure-relative-import.fixture");
@@ -177,7 +170,7 @@ test("the checker accepts an allowed pure relative import", () =>
   ));
 
 test("the checker accepts a pure Effect module", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given an import of effect/Array, a module of pure functions over plain data
       const result = yield* checkFixture("src/live-machine.ts", "pure-effect-module-import.ts");
@@ -192,7 +185,7 @@ test("the checker accepts a pure Effect module", () =>
   ));
 
 test("the checker rejects the root Effect entry", () =>
-  Effect.runPromise(
+  runWithTestPlatform(
     Effect.gen(function* () {
       // #given an import from the root "effect" entry, which carries the Effect runtime
       const result = yield* checkFixture("src/live-machine.ts", "root-effect-import.ts");
