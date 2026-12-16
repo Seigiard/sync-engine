@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.0 — 2026-12-16
+
+### API
+
+- `openFreshness` also accepts the data-last form
+  `openFreshness(statePath)(options)`. The existing
+  `openFreshness(options, statePath)` call is unchanged.
+- `FreshnessFailed`, `OutputOwnershipFailed` and `ScanFailed` are now
+  `Schema.TaggedError` classes. Their `_tag`, fields and `instanceof` checks
+  are unchanged.
+
+### Internals
+
+- The engine source passes every `@effect/language-service` rule as an error.
+  Runtime behavior is unchanged.
+
+### Consumer compatibility
+
+- Existing package-root imports and calls remain valid. No source change is
+  required.
+- Engine error texts and the retained freshness format are unchanged.
+- The package continues to require the exact `effect@4.0.1` peer.
+
 ## 0.6.0 — 2026-11-15
 
 ### Output cleanup
