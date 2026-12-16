@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Exit } from "effect";
+import { Array as Arr, Effect, Exit } from "effect";
 import { engineStatePath, observeSourcePath, openSynchronization, readSourceDirectory, removeAssociatedOutputs, type SourceFileSystem } from "../src/index.ts";
 import { TestFailure } from "./test-failure.ts";
 
@@ -213,7 +213,7 @@ test("cleanup rejects traversal, root removal and symlink ancestors without touc
     const failures = [];
     for (const outputs of [["../user"], [""], ["alias/keep"], [join(root, "user")]]) {
       const cleanup = await Effect.runPromiseExit(removeAssociatedOutputs({ sourcePath, outputPath, sourceRelativePath: "gone", outputs }));
-      failures.push(Exit.isFailure(cleanup) ? cleanup.cause.reasons.map((reason) => (reason._tag === "Fail" ? reason.error._tag : reason._tag)) : []);
+      failures.push(Exit.isFailure(cleanup) ? Arr.map(cleanup.cause.reasons, (reason) => (reason._tag === "Fail" ? reason.error._tag : reason._tag)) : []);
     }
     const missingRoot = await Effect.runPromiseExit(
       removeAssociatedOutputs({ sourcePath: join(root, "missing"), outputPath, sourceRelativePath: "gone", outputs: ["keep"] }),
@@ -243,24 +243,20 @@ test("a supported source directory can project to the old lease filename", async
   await mkdir(join(sourcePath, ".sync-engine.lock"), { recursive: true });
   try {
     // #when the public engine retains output ownership during domain publication
-    await Effect.runPromise(
-      Effect.scoped(
-        openSynchronization({
-          sourcePath,
-          outputPath,
-          declare: () => Effect.succeed({ work: [".sync-engine.lock"], publish: Effect.void }),
-          handle: (path: string) =>
-            Effect.tryPromise({
-              try: async () => {
-                await mkdir(join(outputPath, path));
-                await Bun.write(join(outputPath, path, "result"), "Projected result");
-                return [];
-              },
-              catch: (cause) => new TestFailure({ message: String(cause) }),
-            }).pipe(Effect.uninterruptible),
-        }),
-      ),
-    );
+    await openSynchronization({
+      sourcePath,
+      outputPath,
+      declare: () => Effect.succeed({ work: [".sync-engine.lock"], publish: Effect.void }),
+      handle: (path: string) =>
+        Effect.tryPromise({
+          try: async () => {
+            await mkdir(join(outputPath, path));
+            await Bun.write(join(outputPath, path, "result"), "Projected result");
+            return [];
+          },
+          catch: (cause) => TestFailure.make({ message: String(cause) }),
+        }).pipe(Effect.uninterruptible),
+    }).pipe(Effect.scoped, Effect.runPromise);
     // #then application output and engine bookkeeping have distinct locations
     expect(await readFile(join(outputPath, ".sync-engine.lock", "result"), "utf8")).toBe("Projected result");
   } finally {
@@ -322,23 +318,19 @@ test("session-bound cleanup validates every projection before removing any decla
   const rejected: boolean[] = [];
   try {
     // #when a handler requests bound cleanup for each unsafe complete declaration
-    await Effect.runPromise(
-      Effect.scoped(
-        openSynchronization({
-          sourcePath,
-          outputPath,
-          statePath,
-          declare: () => Effect.succeed({ work: ["cleanup"], publish: Effect.void }),
-          handle: (_work: string, cleanup?: BoundCleanup) =>
-            Effect.forEach(declarations, (outputs) => (cleanup?.(outputs) ?? Effect.succeed(false)).pipe(Effect.exit)).pipe(
-              Effect.map((exits) => {
-                rejected.push(...exits.map(Exit.isFailure));
-                return [];
-              }),
-            ),
-        }),
-      ),
-    );
+    await openSynchronization({
+      sourcePath,
+      outputPath,
+      statePath,
+      declare: () => Effect.succeed({ work: ["cleanup"], publish: Effect.void }),
+      handle: (_work: string, cleanup?: BoundCleanup) =>
+        Effect.forEach(declarations, (outputs) => (cleanup?.(outputs) ?? Effect.succeed(false)).pipe(Effect.exit), { concurrency: 1 }).pipe(
+          Effect.map((exits) => {
+            rejected.push(...Arr.map(exits, Exit.isFailure));
+            return [];
+          }),
+        ),
+    }).pipe(Effect.scoped, Effect.runPromise);
     // #then each rejection preserves every previously declared projection and protected tree
     expect({
       rejected,
@@ -366,16 +358,12 @@ test("a default state area overlapping the source root is rejected before source
   await Bun.write(join(sourcePath, "source.txt"), "Original source");
   try {
     // #when a public engine session tries to use that overlapping state layout
-    const exit = await Effect.runPromiseExit(
-      Effect.scoped(
-        openSynchronization({
-          sourcePath,
-          outputPath,
-          declare: () => Effect.succeed({ work: [], publish: Effect.void }),
-          handle: (_work: string) => Effect.succeed([]),
-        }),
-      ),
-    );
+    const exit = await openSynchronization({
+      sourcePath,
+      outputPath,
+      declare: () => Effect.succeed({ work: [], publish: Effect.void }),
+      handle: (_work: string) => Effect.succeed([]),
+    }).pipe(Effect.scoped, Effect.runPromiseExit);
     // #then source authority remains read-only, including before a scan begins
     expect({ rejected: Exit.isFailure(exit), sourceNames: await readdir(sourcePath), bytes: await readFile(join(sourcePath, "source.txt"), "utf8") }).toEqual({
       rejected: true,

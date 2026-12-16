@@ -2,12 +2,12 @@ import { test, expect } from "bun:test";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Exit } from "effect";
+import { Array as Arr, Effect, Exit, String as Str } from "effect";
 import { openSynchronization, runInitialPass } from "../src/index.ts";
 import { TestFailure } from "./test-failure.ts";
 
 const io = <A>(run: () => Promise<A>) =>
-  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
+  Effect.tryPromise({ try: run, catch: (cause) => TestFailure.make({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 type BoundCleanup = (outputs: readonly string[]) => Effect.Effect<boolean, Error>;
 
 test("regular source paths produce downstream work before final publication", async () => {
@@ -30,7 +30,13 @@ test("regular source paths produce downstream work before final publication", as
             work: ["prepare"],
             publish: io(async () => {
               const downstream = await readFile(join(outputPath, "downstream"), "utf8");
-              await Bun.write(join(outputPath, "published"), `${entries.map((entry) => `${entry.kind}:${entry.path}`).join("\n")}\n${downstream}`);
+              await Bun.write(
+                join(outputPath, "published"),
+                `${Arr.join(
+                  Arr.map(entries, (entry) => `${entry.kind}:${entry.path}`),
+                  "\n",
+                )}\n${downstream}`,
+              );
             }),
           }),
         handle: (work) =>
@@ -70,7 +76,7 @@ test("a killed output owner does not block a new process from publishing", async
     const reader = child.stdout.getReader();
     const ready = await reader.read();
     reader.releaseLock();
-    if (new TextDecoder().decode(ready.value).trim() !== "output acquired") throw new Error("Child did not acquire output");
+    if (Str.trim(new TextDecoder().decode(ready.value)) !== "output acquired") throw new Error("Child did not acquire output");
     // #when the owner is killed and a new initial pass uses its output tree
     child.kill("SIGKILL");
     const exit = await child.exited;
@@ -112,7 +118,7 @@ test("a failed handler retains prior publication and releases ownership for repl
         sourcePath,
         outputPath,
         declare,
-        handle: () => Effect.fail(new TestFailure({ message: "Cannot prepare" })),
+        handle: () => Effect.fail(TestFailure.make({ message: "Cannot prepare" })),
       }).pipe(
         Effect.as("unexpected success"),
         Effect.catch((error) => Effect.succeed(error.message)),
@@ -201,26 +207,22 @@ test("handlers remove declared obsolete projections during initial and later ses
   const removed: { readonly work: string; readonly value: boolean }[] = [];
   try {
     // #when the same handler receives work during opening and after opening returns
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const session = yield* openSynchronization({
-            sourcePath,
-            outputPath,
-            declare: () => Effect.succeed({ work: ["initial"], publish: Effect.void }),
-            handle: (work: string, cleanup?: BoundCleanup) =>
-              (cleanup?.([`obsolete-${work}`]) ?? Effect.succeed(false)).pipe(
-                Effect.map((value) => {
-                  removed.push({ work, value });
-                  return [];
-                }),
-              ),
-          });
-          yield* session.submit(["later"]);
-          yield* session.awaitCompletion;
-        }),
-      ),
-    );
+    await Effect.gen(function* () {
+      const session = yield* openSynchronization({
+        sourcePath,
+        outputPath,
+        declare: () => Effect.succeed({ work: ["initial"], publish: Effect.void }),
+        handle: (work: string, cleanup?: BoundCleanup) =>
+          (cleanup?.([`obsolete-${work}`]) ?? Effect.succeed(false)).pipe(
+            Effect.map((value) => {
+              removed.push({ work, value });
+              return [];
+            }),
+          ),
+      });
+      yield* session.submit(["later"]);
+      yield* session.awaitCompletion;
+    }).pipe(Effect.scoped, Effect.runPromise);
     // #then the public handler capability removes exactly its declared obsolete paths in both phases
     expect({
       removed,
@@ -256,36 +258,28 @@ test("captured cleanup rejects after successful and failed opening scopes withou
   let afterFailedScope: BoundCleanup | undefined;
   try {
     // #when each captured operation is called only after its owning scope has closed
-    await Effect.runPromise(
-      Effect.scoped(
-        openSynchronization({
-          sourcePath,
-          outputPath: successfulOutputPath,
-          declare: () => Effect.succeed({ work: ["capture"], publish: Effect.void }),
-          handle: (_work: string, cleanup?: BoundCleanup) =>
-            Effect.sync(() => {
-              afterSuccessfulScope = cleanup;
+    await openSynchronization({
+      sourcePath,
+      outputPath: successfulOutputPath,
+      declare: () => Effect.succeed({ work: ["capture"], publish: Effect.void }),
+      handle: (_work: string, cleanup?: BoundCleanup) =>
+        Effect.sync(() => {
+          afterSuccessfulScope = cleanup;
+          return [];
+        }),
+    }).pipe(Effect.scoped, Effect.runPromise);
+    const failedOpening = await openSynchronization({
+      sourcePath,
+      outputPath: failedOutputPath,
+      declare: () => Effect.succeed({ work: ["capture", "fail"], publish: Effect.void }),
+      handle: (work: string, cleanup?: BoundCleanup) =>
+        work === "capture"
+          ? Effect.sync(() => {
+              afterFailedScope = cleanup;
               return [];
-            }),
-        }),
-      ),
-    );
-    const failedOpening = await Effect.runPromiseExit(
-      Effect.scoped(
-        openSynchronization({
-          sourcePath,
-          outputPath: failedOutputPath,
-          declare: () => Effect.succeed({ work: ["capture", "fail"], publish: Effect.void }),
-          handle: (work: string, cleanup?: BoundCleanup) =>
-            work === "capture"
-              ? Effect.sync(() => {
-                  afterFailedScope = cleanup;
-                  return [];
-                })
-              : Effect.fail(new TestFailure({ message: "Opening failed after capture" })),
-        }),
-      ),
-    );
+            })
+          : Effect.fail(TestFailure.make({ message: "Opening failed after capture" })),
+    }).pipe(Effect.scoped, Effect.runPromiseExit);
     const successfulCall = await Effect.runPromiseExit(afterSuccessfulScope?.(["obsolete"]) ?? Effect.succeed(false));
     const failedCall = await Effect.runPromiseExit(afterFailedScope?.(["obsolete"]) ?? Effect.succeed(false));
     // #then owner-scope lifetime, not captured function identity, prevents later removal

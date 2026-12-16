@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Array as Arr, Config, Console, Effect, Option, pipe, Record, Result, Schema, String as Str } from "effect";
 import { init, invalidationTarget, Payload, step, view, type Event, type PassRequest, type Session } from "../src/live-machine.ts";
 
 /*
@@ -125,9 +126,11 @@ function start(config: Config): Ghost {
 }
 
 function clone(ghost: Ghost): Ghost {
+  const held: Req[] = [];
+  for (const req of ghost.held) held.push({ ...req, applied: [...req.applied] });
   return {
     ...ghost,
-    held: ghost.held.map((req) => ({ ...req, applied: [...req.applied] })),
+    held,
     activity: ghost.activity === null ? null : { ...ghost.activity },
   };
 }
@@ -293,7 +296,10 @@ function apply(source: Ghost, move: Move): Applied {
   const post = result.state;
   ghost.state = post;
   const commands = result.commands;
-  const has = (tag: string) => commands.some((command) => command.tag === tag);
+  const has = (tag: string) => {
+    for (const command of commands) if (command.tag === tag) return true;
+    return false;
+  };
   const live = pre.tag === "live";
   const prePhase = live ? pre.phase : null;
 
@@ -362,9 +368,13 @@ function apply(source: Ghost, move: Move): Applied {
       const pass = activity as Extract<Activity, { kind: "pass" }>;
       ghost.activity = null;
       commitChecks(pass.attempt);
-      const arrivedAfterClaim = ghost.held.some((req) => !req.inPass);
-      for (const req of ghost.held) if (req.inPass && req.attempt < pass.attempt) goals.push("retained payload discharged by a later attempt");
-      ghost.held = ghost.held.filter((req) => !req.inPass);
+      const arrived: Req[] = [];
+      for (const req of ghost.held) {
+        if (!req.inPass) arrived.push(req);
+        else if (req.attempt < pass.attempt) goals.push("retained payload discharged by a later attempt");
+      }
+      const arrivedAfterClaim = arrived.length > 0;
+      ghost.held = arrived;
       if (event.changes.length > 0) changeReq = event.changes[0]!;
       mustStartPass = arrivedAfterClaim || event.changes.length > 0;
       break;
@@ -379,10 +389,16 @@ function apply(source: Ghost, move: Move): Applied {
       if (event.discharged) {
         // The pass committed before the failure: its payload was applied and is discharged.
         commitChecks(pass.attempt);
-        ghost.held = ghost.held.filter((req) => !req.inPass);
+        const kept: Req[] = [];
+        for (const req of ghost.held) if (!req.inPass) kept.push(req);
+        ghost.held = kept;
       }
-      for (const req of ghost.held) req.inPass = false;
-      if (!event.endsAttempt) mustStartPass = ghost.held.some((req) => req.arrival);
+      let arrival = false;
+      for (const req of ghost.held) {
+        req.inPass = false;
+        if (req.arrival) arrival = true;
+      }
+      if (!event.endsAttempt) mustStartPass = arrival;
       break;
     }
     case "attemptClosed":
@@ -490,7 +506,7 @@ function apply(source: Ghost, move: Move): Applied {
         );
         ghost.activity = { kind: "pass", attempt: command.attempt, pass: command.pass, claimed: null };
         ghost.arrivals = 0;
-        ghost.held = ghost.held.map((req) => ({ ...req, inPass: true, arrival: false }));
+        for (const [index, req] of ghost.held.entries()) ghost.held[index] = { ...req, inPass: true, arrival: false };
         break;
       case "invalidate":
         check(
@@ -516,7 +532,14 @@ function apply(source: Ghost, move: Move): Applied {
         if (command.exit.tag === "failure")
           check(command.exit.cause === post.failure, "S2", `completion failed with ${command.exit.cause}, but the session reports ${post.failure}`);
         if (command.exit.tag === "success")
-          check(ghost.held.length === 0, "P3", `completion succeeded while ${ghost.held.map((req) => req.token ?? "a trigger").join(", ")} was held`);
+          check(
+            ghost.held.length === 0,
+            "P3",
+            `completion succeeded while ${Arr.join(
+              Arr.map(ghost.held, (req) => req.token ?? "a trigger"),
+              ", ",
+            )} was held`,
+          );
         ghost.currentSettled = true;
         break;
       case "settleReady":
@@ -533,7 +556,8 @@ function apply(source: Ghost, move: Move): Applied {
   if (post.tag === "live") {
     const phase = post.phase;
     const payload = phase.tag === "passing" ? phase.payload : null;
-    const known = new Set(ghost.held.map((req) => req.token).filter((token): token is string => token !== null));
+    const known = new Set<string>();
+    for (const req of ghost.held) if (req.token !== null) known.add(req.token);
     for (const token of [...post.owed.paths, ...(payload?.paths ?? [])])
       check(known.has(token), "P2", `holder contains ${token}, which is discharged or unknown`);
     for (const req of ghost.held) {
@@ -541,7 +565,7 @@ function apply(source: Ghost, move: Move): Applied {
       check(holder !== null, "P1", `${req.token ?? "a trigger"} is marked in a pass that does not exist`);
       if (holder === null) continue;
       if (req.token !== null) {
-        const count = (post.owed.paths.includes(req.token) ? 1 : 0) + (payload?.paths.includes(req.token) ? 1 : 0);
+        const count = (post.owed.paths.includes(req.token) ? 1 : 0) + (payload !== null && payload.paths.includes(req.token) ? 1 : 0);
         check(count === 1 && holder.paths.includes(req.token), "P1", `${req.token} is in ${count} holders or the wrong one`);
       }
       check(holder.kind !== null, "P1", `${req.token ?? "a trigger"} sits in an empty holder`);
@@ -572,12 +596,14 @@ function apply(source: Ghost, move: Move): Applied {
   return { ghost, violations, pair, goals };
 }
 
+const encodeJson = Schema.encodeResult(Schema.fromJsonString(Schema.Unknown));
+/** JSON text of plain data; the harness only encodes arrays and objects of primitives, which always encode. */
+const toJson = (value: unknown): string => Result.getOrThrow(encodeJson(value));
+
 function canonical(ghost: Ghost): string {
   const state = ghost.state;
   const names = new Map<string, string>();
-  ghost.held.forEach((req, index) => {
-    if (req.token !== null) names.set(req.token, `h${index}`);
-  });
+  for (const [index, req] of ghost.held.entries()) if (req.token !== null) names.set(req.token, `h${index}`);
   const name = (token: string) => {
     let known = names.get(token);
     if (known === undefined) {
@@ -589,8 +615,8 @@ function canonical(ghost: Ghost): string {
   const base = state.ids;
   const attempt = (value: number | null) => (value === null ? null : value - base.attempt);
   const pass = (value: number) => value - base.pass;
-  const payload = (value: Payload | null) => (value === null ? null : [value.kind, value.force, value.paths.map(name)]);
-  const request = (value: PassRequest | null) => (value === null ? null : [value.kind, value.force, value.changedPaths.map(name)]);
+  const payload = (value: Payload | null) => (value === null ? null : [value.kind, value.force, Arr.map(value.paths, name)]);
+  const request = (value: PassRequest | null) => (value === null ? null : [value.kind, value.force, Arr.map(value.changedPaths, name)]);
   let session: unknown;
   if (state.tag === "live") {
     const phase = state.phase;
@@ -608,7 +634,7 @@ function canonical(ghost: Ghost): string {
   } else if (state.tag === "halting") session = [state.tag, attempt(state.attempt), state.cause, state.ready, state.failure, state.availability];
   else session = [state.tag, attempt(state.attempt), state.failure, state.availability];
   const current = ghost.openAttempt;
-  const held = ghost.held.map((req) => [
+  const held = Arr.map(ghost.held, (req) => [
     req.token === null ? null : name(req.token),
     req.force,
     req.gen - base.gen,
@@ -624,7 +650,7 @@ function canonical(ghost: Ghost): string {
         ? ["opening", attempt(ghost.activity.attempt), ghost.activity.usable, ghost.activity.fresh]
         : ["pass", attempt(ghost.activity.attempt), pass(ghost.activity.pass), request(ghost.activity.claimed)];
   const gap = ghost.gap === null ? null : [payload(ghost.gap.payload), name(ghost.gap.token), attempt(ghost.gap.target), ghost.gap.beforeStop];
-  return JSON.stringify([
+  return toJson([
     ghost.recovery,
     session,
     held,
@@ -679,8 +705,13 @@ function explore(config: Config, depth: number): Exploration {
       for (const goal of next.goals) goals.add(goal);
       if (next.violations.length > 0) {
         for (const violation of next.violations) {
-          const id = violation.slice(1, violation.indexOf("]"));
-          if (!violations.has(id)) violations.set(id, `${violation} | ${config.name}: ${[...trail, move].join(" → ")}`);
+          const end = pipe(
+            violation,
+            Str.indexOf("]"),
+            Option.getOrElse(() => -1),
+          );
+          const id = Str.slice(1, end)(violation);
+          if (!violations.has(id)) violations.set(id, `${violation} | ${config.name}: ${Arr.join([...trail, move], " → ")}`);
         }
         continue;
       }
@@ -708,7 +739,7 @@ function replay(config: Config, moves: readonly Move[]) {
   return { ghost, violations, view: view(ghost.state) };
 }
 
-const DEPTH = Number(process.env.LIVE_MODEL_DEPTH ?? 10);
+const DEPTH = Effect.runSync(Config.Number("LIVE_MODEL_DEPTH").pipe(Config.withDefault(10)));
 
 const requiredPairs = [
   "opening × notify",
@@ -779,19 +810,20 @@ test("Payload combine is a monoid with empty as identity", () => {
   // #given every payload over a small domain of kinds, force and ordered path lists
   const kinds = ["resync", "watcher", "reconcile"] as const;
   const paths = [[], ["a"], ["b"], ["a", "b"], ["b", "a"]];
-  const values = [Payload.empty, ...kinds.flatMap((kind) => [false, true].flatMap((force) => paths.map((list) => Payload.of(kind, force, list))))];
+  const values = [
+    Payload.empty,
+    ...Arr.flatMap(kinds, (kind) => Arr.flatMap([false, true], (force) => Arr.map(paths, (list) => Payload.of(kind, force, list)))),
+  ];
   // #when identity and associativity are evaluated on all pairs and triples
-  const identity = values.filter(
-    (value) =>
-      JSON.stringify(Payload.combine(Payload.empty, value)) !== JSON.stringify(value) ||
-      JSON.stringify(Payload.combine(value, Payload.empty)) !== JSON.stringify(value),
+  const identity = Arr.filter(
+    values,
+    (value) => toJson(Payload.combine(Payload.empty, value)) !== toJson(value) || toJson(Payload.combine(value, Payload.empty)) !== toJson(value),
   );
   const associativity: string[] = [];
   for (const a of values)
     for (const b of values)
       for (const c of values) {
-        if (JSON.stringify(Payload.combine(Payload.combine(a, b), c)) !== JSON.stringify(Payload.combine(a, Payload.combine(b, c))))
-          associativity.push(JSON.stringify([a, b, c]));
+        if (toJson(Payload.combine(Payload.combine(a, b), c)) !== toJson(Payload.combine(a, Payload.combine(b, c)))) associativity.push(toJson([a, b, c]));
       }
   // #then both laws hold, and combining keeps force, every path and resync precedence
   expect({
@@ -807,23 +839,27 @@ test(
   () => {
     // #given three recovery configurations and the full harness alphabet
     const startedAt = performance.now();
-    const runs = configs.map((config) => ({ config: config.name, ...explore(config, DEPTH) }));
+    const runs = Arr.map(configs, (config) => ({ config: config.name, ...explore(config, DEPTH) }));
     const seconds = Number(((performance.now() - startedAt) / 1000).toFixed(1));
-    const pairs = new Set(runs.flatMap((run) => [...run.pairs]));
-    const goals = new Set(runs.flatMap((run) => [...run.goals]));
-    const violations = Object.fromEntries(runs.flatMap((run) => [...run.violations.entries()].map(([id, example]) => [`${run.config} ${id}`, example])));
-    console.log(
-      JSON.stringify({
-        depth: DEPTH,
-        seconds,
-        runs: runs.map((run) => ({ config: run.config, sequences: run.sequences, configurations: run.configurations, transitions: run.transitions })),
-      }),
+    const pairs = new Set(Arr.flatMap(runs, (run) => Arr.fromIterable(run.pairs)));
+    const goals = new Set(Arr.flatMap(runs, (run) => Arr.fromIterable(run.goals)));
+    const violations = Record.fromEntries(
+      Arr.flatMap(runs, (run) => Arr.map(Arr.fromIterable(run.violations), ([id, example]) => [`${run.config} ${id}`, example] as const)),
+    );
+    Effect.runSync(
+      Console.log(
+        toJson({
+          depth: DEPTH,
+          seconds,
+          runs: Arr.map(runs, (run) => ({ config: run.config, sequences: run.sequences, configurations: run.configurations, transitions: run.transitions })),
+        }),
+      ),
     );
     // #then no invariant fails, and the search reached every required transition and goal
     expect({
       violations,
-      missingPairs: requiredPairs.filter((pair) => !pairs.has(pair)),
-      missingGoals: requiredGoals.filter((goal) => !goals.has(goal)),
+      missingPairs: Arr.filter(requiredPairs, (pair) => !pairs.has(pair)),
+      missingGoals: Arr.filter(requiredGoals, (goal) => !goals.has(goal)),
     }).toEqual({ violations: {}, missingPairs: [], missingGoals: [] });
   },
   { timeout: 600_000 },

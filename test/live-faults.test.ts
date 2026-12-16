@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rename, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Cause, Effect, Exit, Fiber, Scope } from "effect";
+import { Array as Arr, Cause, DateTime, Effect, Exit, Fiber, Scope, String as Str } from "effect";
 import { startLiveSynchronizationWithHooks, type LiveHandle } from "../src/live.ts";
 import { TestFailure } from "./test-failure.ts";
 
@@ -19,31 +19,29 @@ type ExitKind = "ok" | "typed failure" | "defect" | "interruption" | "failing fi
 type Fault = "handler fails" | "handler dies" | "handler interrupts" | "publish fails" | "finalizer dies" | "trailing scan fails" | "close is held";
 
 const io = <A>(run: () => Promise<A>) =>
-  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
+  Effect.tryPromise({ try: run, catch: (cause) => TestFailure.make({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 
 const closeOf = (scope: Scope.Closeable) =>
-  Effect.race(
-    Effect.exit(Scope.close(scope, Exit.void)).pipe(Effect.map((exit) => (Exit.isSuccess(exit) ? ("closed" as const) : ("close failed" as const)))),
-    Effect.sleep(2000).pipe(Effect.as("hung" as const)),
+  Effect.exit(Scope.close(scope, Exit.void)).pipe(
+    Effect.map((exit) => (Exit.isSuccess(exit) ? ("closed" as const) : ("close failed" as const))),
+    Effect.race(Effect.sleep(2000).pipe(Effect.as("hung" as const))),
   );
 
 const settle = <A, E>(effect: Effect.Effect<A, E>) =>
-  Effect.race(
-    Effect.exit(effect).pipe(Effect.map((exit) => (Exit.isSuccess(exit) ? ("succeeded" as const) : ("failed" as const)))),
-    Effect.sleep(2000).pipe(Effect.as("hung" as const)),
+  Effect.exit(effect).pipe(
+    Effect.map((exit) => (Exit.isSuccess(exit) ? ("succeeded" as const) : ("failed" as const))),
+    Effect.race(Effect.sleep(2000).pipe(Effect.as("hung" as const))),
   );
 
 // Settles like `settle`, and also reports whether a failure carries the dying finalizer's cause.
 const settleWithCause = <A, E>(effect: Effect.Effect<A, E>) =>
-  Effect.race(
-    Effect.exit(effect).pipe(
-      Effect.map((exit) =>
-        Exit.isSuccess(exit)
-          ? { settled: "succeeded" as const, finalizerCause: false }
-          : { settled: "failed" as const, finalizerCause: Cause.pretty(exit.cause).includes("attempt finalizer failed") },
-      ),
+  Effect.exit(effect).pipe(
+    Effect.map((exit) =>
+      Exit.isSuccess(exit)
+        ? { settled: "succeeded" as const, finalizerCause: false }
+        : { settled: "failed" as const, finalizerCause: exit.cause.pipe(Cause.pretty, Str.includes("attempt finalizer failed")) },
     ),
-    Effect.sleep(2000).pipe(Effect.as({ settled: "hung" as const, finalizerCause: false })),
+    Effect.race(Effect.sleep(2000).pipe(Effect.as({ settled: "hung" as const, finalizerCause: false }))),
   );
 
 function faultsFor(activity: Activity, kind: ExitKind): Set<Fault> {
@@ -75,7 +73,7 @@ async function runFaultCell(activity: Activity, kind: ExitKind) {
   const sourcePath = join(root, "source");
   const parkedPath = join(root, "parked");
   const outputPath = join(root, "output");
-  const stamp = new Date("2020-01-01T00:00:00Z");
+  const stamp = DateTime.toDateUtc(DateTime.makeUnsafe("2020-01-01T00:00:00Z"));
   await mkdir(sourcePath);
   await Bun.write(join(sourcePath, "note.txt"), "Original");
   await utimes(join(sourcePath, "note.txt"), stamp, stamp);
@@ -111,7 +109,7 @@ async function runFaultCell(activity: Activity, kind: ExitKind) {
         return {
           work: ["note.txt"],
           publish: Effect.gen(function* () {
-            if (fire("publish fails", !initial)) return yield* new TestFailure({ message: "publication failed" });
+            if (fire("publish fails", !initial)) return yield* TestFailure.make({ message: "publication failed" });
             if (!initial) published.push(request.changedPaths);
             if (fire("trailing scan fails", !initial)) yield* io(park);
           }),
@@ -121,7 +119,7 @@ async function runFaultCell(activity: Activity, kind: ExitKind) {
       Effect.suspend(() => {
         // The opening under test is the first one; the pass under test is the first follow-up.
         const inScope = activity === "opening" ? initialDeclarations === 1 && followUpDeclarations === 0 : followUpDeclarations === 1;
-        if (fire("handler fails", inScope)) return Effect.fail(new TestFailure({ message: "handler failed" }));
+        if (fire("handler fails", inScope)) return Effect.fail(TestFailure.make({ message: "handler failed" }));
         if (fire("handler dies", inScope)) return Effect.die("handler defect");
         if (fire("handler interrupts", inScope)) return Effect.interrupt;
         return io(async () => {
@@ -155,7 +153,7 @@ async function runFaultCell(activity: Activity, kind: ExitKind) {
           yield* session.ready;
           yield* session.notify(["note.txt"]);
         }
-        const hintPublished = () => published.filter((paths) => paths.includes("note.txt")).length;
+        const hintPublished = () => Arr.filter(published, (paths) => paths.includes("note.txt")).length;
         if (activity === "close" && kind === "interruption") {
           // Stop the session once the failed attempt's close is held.
           yield* Effect.promise(() => closeHolding.promise);

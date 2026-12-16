@@ -7,7 +7,7 @@ import { openSynchronization } from "../src/index.ts";
 import { TestFailure } from "./test-failure.ts";
 
 const io = <A>(run: () => Promise<A>) =>
-  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
+  Effect.tryPromise({ try: run, catch: (cause) => TestFailure.make({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 
 function gate() {
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -33,29 +33,25 @@ test("the minimum is published and reported before held remaining work finishes"
   let atReport: { minimum: string; remaining: boolean } | undefined;
 
   try {
-    const running = Effect.runPromise(
-      Effect.scoped(
-        openSynchronization({
-          sourcePath,
-          outputPath,
-          declare: () => Effect.succeed({ minimum: ["minimum"], work: ["remaining"], publish: Effect.void }),
-          onMinimum: io(async () => {
-            atReport = { minimum: await readFile(join(outputPath, "minimum"), "utf8"), remaining: await exists(join(outputPath, "remaining")) };
-            reported.open();
-          }),
-          handle: (work: string) =>
-            io(async () => {
-              if (work === "remaining") {
-                entered.open();
-                await release.promise;
-              }
-              await Bun.write(join(outputPath, work), `${work} result`);
+    const running = openSynchronization({
+      sourcePath,
+      outputPath,
+      declare: () => Effect.succeed({ minimum: ["minimum"], work: ["remaining"], publish: Effect.void }),
+      onMinimum: io(async () => {
+        atReport = { minimum: await readFile(join(outputPath, "minimum"), "utf8"), remaining: await exists(join(outputPath, "remaining")) };
+        reported.open();
+      }),
+      handle: (work: string) =>
+        io(async () => {
+          if (work === "remaining") {
+            entered.open();
+            await release.promise;
+          }
+          await Bun.write(join(outputPath, work), `${work} result`);
 
-              return [];
-            }),
-        }).pipe(Effect.asVoid),
-      ),
-    );
+          return [];
+        }),
+    }).pipe(Effect.asVoid, Effect.scoped, Effect.runPromise);
     // #when the minimum drains while the remaining work is still held
     await Promise.race([reported.promise, running]);
     await Promise.race([entered.promise, Bun.sleep(2000)]);
@@ -84,27 +80,25 @@ test("a minimum that cannot be prepared fails before readiness and before remain
 
   try {
     // #when the open runs
-    const outcome = await Effect.runPromise(
-      Effect.scoped(
-        openSynchronization({
-          sourcePath,
-          outputPath,
-          declare: () => Effect.succeed({ minimum: ["minimum"], work: ["remaining"], publish: Effect.void }),
-          onMinimum: Effect.sync(() => {
-            reported = true;
-          }),
-          handle: (work: string) =>
-            work === "minimum"
-              ? Effect.fail(new TestFailure({ message: "Cannot prepare minimum" }))
-              : io(async () => {
-                  await Bun.write(join(outputPath, "remaining"), "started");
-                  return [];
-                }),
-        }).pipe(
-          Effect.as("success"),
-          Effect.catch((error) => Effect.succeed(error.message)),
-        ),
-      ),
+    const outcome = await openSynchronization({
+      sourcePath,
+      outputPath,
+      declare: () => Effect.succeed({ minimum: ["minimum"], work: ["remaining"], publish: Effect.void }),
+      onMinimum: Effect.sync(() => {
+        reported = true;
+      }),
+      handle: (work: string) =>
+        work === "minimum"
+          ? Effect.fail(TestFailure.make({ message: "Cannot prepare minimum" }))
+          : io(async () => {
+              await Bun.write(join(outputPath, "remaining"), "started");
+              return [];
+            }),
+    }).pipe(
+      Effect.as("success"),
+      Effect.catch((error) => Effect.succeed(error.message)),
+      Effect.scoped,
+      Effect.runPromise,
     );
     // #then no readiness was reported and the remaining work never ran
     expect({ outcome, reported, remainingStarted: await exists(join(outputPath, "remaining")) }).toEqual({

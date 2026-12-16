@@ -7,7 +7,7 @@ import { openLiveSynchronization, openSynchronization, type LiveSynchronization 
 import { TestFailure } from "./test-failure.ts";
 
 const io = <A>(run: () => Promise<A>) =>
-  Effect.tryPromise({ try: run, catch: (cause) => new TestFailure({ message: String(cause) }) }).pipe(Effect.uninterruptible);
+  Effect.tryPromise({ try: run, catch: (cause) => TestFailure.make({ message: String(cause) }) }).pipe(Effect.uninterruptible);
 type BoundCleanup = (outputs: readonly string[]) => Effect.Effect<boolean, Error>;
 
 test("scope shutdown closes pass admission before awaiting a started publication and restart replays it", async () => {
@@ -70,7 +70,7 @@ test("scope shutdown closes pass admission before awaiting a started publication
     // An independently damaged output proves restart did not trust unfinished success.
     await Bun.write(join(outputPath, "published"), "Unfinished publication");
     held = false;
-    await Effect.runPromise(Effect.scoped(openLiveSynchronization(options)));
+    await openLiveSynchronization(options).pipe(Effect.scoped, Effect.runPromise);
     // #then admission was closed immediately and startup repaired the actual artifact
     expect({
       during,
@@ -133,7 +133,7 @@ test("shutdown during initial traversal leaves prior output intact and releases 
       { signal: controller.signal },
     );
     const before = await readFile(join(outputPath, "published"), "utf8");
-    await Effect.runPromise(Effect.scoped(openLiveSynchronization(options)));
+    await openLiveSynchronization(options).pipe(Effect.scoped, Effect.runPromise);
     // #then the cancelled scan did not publish and a fresh owner can rediscover current work
     expect({
       interrupted: Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause),
@@ -199,7 +199,7 @@ test("shutdown joins an admitted cleanup handler before releasing output ownersh
     release.resolve();
     const exit = await running;
     later = false;
-    await Effect.runPromise(Effect.scoped(openSynchronization(options)));
+    await openSynchronization(options).pipe(Effect.scoped, Effect.runPromise);
     // #then cleanup finishes before the released lease permits a new owner
     expect({
       during,
