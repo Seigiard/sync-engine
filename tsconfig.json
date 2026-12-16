@@ -179,6 +179,21 @@
             // bun:test takes Promise-returning test bodies, and scripts are Promise-based CLI entry points. Follow-up: #32
             "include": ["test/**/*.ts", "scripts/**/*.ts"],
             "options": { "diagnosticSeverity": { "asyncFunction": "off" } }
+          },
+          {
+            // The release workflow runs this script with plain node and installs no dependencies, so the job holding the
+            // npm publish token runs no dependency code (docs/releases.md). Rules that need an effect import stay off here.
+            "include": ["scripts/verify-pack.ts"],
+            "options": {
+              "diagnosticSeverity": {
+                "globalConsole": "off",
+                "globalJson": "off",
+                "preferEffectArray": "off",
+                "preferEffectNumber": "off",
+                "preferEffectString": "off",
+                "processEnv": "off"
+              }
+            }
           }
         ]
       }
